@@ -1,0 +1,15 @@
+# Default gitleaks rules plus a rule for connection URLs that carry a password.
+[extend]
+useDefault = true
+
+# The default rules do not flag connection URLs that carry a password. Local test databases, documentation
+# hosts and ${VARIABLE} placeholders are allowed.
+[[rules]]
+id = "connection-url-with-password"
+description = "Database, cache or queue connection URL with an embedded password"
+regex = '''(?i)\b(?:rediss?|mongodb(?:\+srv)?|postgres(?:ql)?|mysql|mariadb|amqps?)://[^:/\s'"@${}<>]+:[^@/\s'"${}<>]{8,}@[^\s'"]+'''
+keywords = ["redis", "mongodb", "postgres", "mysql", "mariadb", "amqp"]
+[[rules.allowlists]]
+description = "Local test databases and documentation hosts"
+regexTarget = "match"
+regexes = ['''@(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|[A-Za-z0-9.-]*\bexample\.(?:com|net|org))(?:[:/?]|$)''']
