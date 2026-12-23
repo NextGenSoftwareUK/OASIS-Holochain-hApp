@@ -22,39 +22,116 @@ fn index_base(kind: &str, value: &str) -> ExternResult<EntryHash> {
     Path::from(format!("oasis.{kind}.{}", value.replace('.', "_dot_").replace('/', "_slash_"))).path_entry_hash()
 }
 
-fn index_record(kind: &str, value: &str, target: ActionHash, link_type: LinkTypes) -> ExternResult<()> {
-    create_link(index_base(kind, value)?, target, link_type, ())?;
+/// One index entry of a record: the kind and value that make its base, and the link type. The first is always the record's id.
+type Index = (&'static str, String, LinkTypes);
+
+fn avatar_index(avatar: &Avatar) -> Vec<Index> {
+    vec![
+        ("avatar-id", avatar.id.clone(), LinkTypes::AvatarById),
+        ("avatar-username", avatar.username.clone(), LinkTypes::AvatarByUsername),
+        ("avatar-email", avatar.email.clone(), LinkTypes::AvatarByEmail),
+        ("avatars", "all".into(), LinkTypes::AllAvatars),
+    ]
+}
+fn detail_index(detail: &AvatarDetail) -> Vec<Index> {
+    vec![
+        ("detail-id", detail.id.clone(), LinkTypes::AvatarDetailById),
+        ("detail-username", detail.username.clone(), LinkTypes::AvatarDetailByUsername),
+        ("detail-email", detail.email.clone(), LinkTypes::AvatarDetailByEmail),
+        ("details", "all".into(), LinkTypes::AllAvatarDetails),
+    ]
+}
+fn holon_index(holon: &Holon) -> Vec<Index> {
+    vec![
+        ("holon-id", holon.id.clone(), LinkTypes::HolonById),
+        ("holon-parent", value_key(&holon.parent_holon_id), LinkTypes::HolonByParentId),
+        ("holon-provider", value_key(&holon.provider_unique_storage_key), LinkTypes::HolonByProviderKey),
+        ("holon-custom", value_key(&holon.custom_key), LinkTypes::HolonByCustomKey),
+        ("holon-metadata", value_key(&holon.meta_data), LinkTypes::HolonByMetadata),
+        ("holons", "all".into(), LinkTypes::AllHolons),
+    ]
+}
+
+/// The index entries of a stored avatar, avatar detail or holon; none for any other record.
+fn index_of(record: &Record) -> ExternResult<Vec<Index>> {
+    let (Some(EntryType::App(def)), Some(entry)) = (record.action().entry_type(), record.entry().as_option()) else {
+        return Ok(Vec::new());
+    };
+    Ok(match <EntryTypes as EntryTypesHelper>::deserialize_from_type(def.zome_index, def.entry_index, entry)? {
+        Some(EntryTypes::Avatar(avatar)) => avatar_index(&avatar),
+        Some(EntryTypes::AvatarDetail(detail)) => detail_index(&detail),
+        Some(EntryTypes::Holon(holon)) => holon_index(&holon),
+        _ => Vec::new(),
+    })
+}
+
+fn add_index(index: Vec<Index>, target: ActionHash) -> ExternResult<()> {
+    for (kind, value, link_type) in index {
+        // An empty value would link every such record to one shared address.
+        if value.is_empty() || value == "null" || value == "\"\"" { continue; }
+        create_link(index_base(kind, &value)?, target.clone(), link_type, ())?;
+    }
     Ok(())
 }
 
+fn remove_index(index: Vec<Index>, target: &ActionHash) -> ExternResult<()> {
+    let target = AnyLinkableHash::from(target.clone());
+    for (kind, value, link_type) in index {
+        for link in get_links(LinkQuery::try_new(index_base(kind, &value)?, link_type)?, GetStrategy::default())? {
+            if link.target == target { delete_link(link.create_link_hash, GetOptions::default())?; }
+        }
+    }
+    Ok(())
+}
+
+/// The live records under one index address, newest first.
+fn index_links(kind: &str, value: &str, link_type: LinkTypes) -> ExternResult<Vec<ActionHash>> {
+    let mut links = get_links(LinkQuery::try_new(index_base(kind, value)?, link_type)?, GetStrategy::default())?;
+    links.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    links.into_iter()
+        .map(|link| ActionHash::try_from(link.target).map_err(|_| wasm_error!(WasmErrorInner::Guest("index target is not an action hash".into()))))
+        .collect()
+}
+
+/// The newest version of each record under an index address, oldest first. Data written before updates removed their old
+/// index entries still has several versions linked, so they are reduced by id here.
 fn linked_records(kind: &str, value: &str, link_type: LinkTypes) -> ExternResult<Vec<Record>> {
-    let links = get_links(LinkQuery::try_new(index_base(kind, value)?, link_type)?, GetStrategy::default())?;
+    let mut seen = std::collections::HashSet::new();
     let mut records = Vec::new();
-    for link in links {
-        let hash = ActionHash::try_from(link.target).map_err(|_| wasm_error!(WasmErrorInner::Guest("index target is not an action hash".into())))?;
-        if let Some(record) = get(hash, GetOptions::default())? { records.push(record); }
+    for hash in index_links(kind, value, link_type)? {
+        if let Some(record) = get(hash, GetOptions::default())? {
+            let identity = index_of(&record)?.into_iter().next().map(|(_, id, _)| id);
+            if identity.map_or(true, |id| seen.insert(id)) { records.push(record); }
+        }
     }
     records.sort_by_key(|record| record.action().timestamp());
     Ok(records)
 }
 
 fn latest(kind: &str, value: &str, link_type: LinkTypes) -> ExternResult<Option<Record>> {
-    Ok(linked_records(kind, value, link_type)?.pop())
+    for hash in index_links(kind, value, link_type)? {
+        if let Some(record) = get(hash, GetOptions::default())? { return Ok(Some(record)); }
+    }
+    Ok(None)
+}
+
+/// Updates a record and moves its index entries to the new version.
+fn update_indexed(original: ActionHash, entry: &EntryTypes, index: Vec<Index>) -> ExternResult<Record> {
+    let old = match get(original.clone(), GetOptions::default())? {
+        Some(record) => index_of(&record)?,
+        None => Vec::new(),
+    };
+    let hash = update_entry(original.clone(), entry)?;
+    remove_index(old, &original)?;
+    add_index(index, hash.clone())?;
+    get(hash, GetOptions::default())?.ok_or_else(|| wasm_error!(WasmErrorInner::Guest("updated record unavailable".into())))
 }
 
 fn create_avatar_record(avatar: Avatar) -> ExternResult<Record> {
     let hash = create_entry(EntryTypes::Avatar(avatar.clone()))?;
-    index_avatar(&avatar, hash.clone())?;
+    add_index(avatar_index(&avatar), hash.clone())?;
     get(hash, GetOptions::default())?.ok_or_else(|| wasm_error!(WasmErrorInner::Guest("created avatar unavailable".into())))
 }
-fn index_avatar(avatar: &Avatar, hash: ActionHash) -> ExternResult<()> {
-    index_record("avatar-id", &avatar.id, hash.clone(), LinkTypes::AvatarById)?;
-    index_record("avatar-username", &avatar.username, hash.clone(), LinkTypes::AvatarByUsername)?;
-    index_record("avatar-email", &avatar.email, hash.clone(), LinkTypes::AvatarByEmail)?;
-    index_record("avatars", "all", hash.clone(), LinkTypes::AllAvatars)?;
-    Ok(())
-}
-
 #[hdk_extern] pub fn create_entry_avatar(avatar: Avatar) -> ExternResult<Record> { create_avatar_record(avatar) }
 #[hdk_extern] pub fn create_avatar(avatar: Avatar) -> ExternResult<Record> { create_avatar_record(avatar) }
 #[hdk_extern] pub fn get_entry_avatar(hash: ActionHash) -> ExternResult<Option<Record>> { get(hash, GetOptions::default()) }
@@ -67,15 +144,29 @@ fn index_avatar(avatar: &Avatar, hash: ActionHash) -> ExternResult<()> {
 pub struct UpdateAvatarInput { pub original_action_hash: ActionHash, pub updated_entry: Avatar }
 #[hdk_extern]
 pub fn update_entry_avatar(input: UpdateAvatarInput) -> ExternResult<Record> {
-    let hash = update_entry(input.original_action_hash, &EntryTypes::Avatar(input.updated_entry.clone()))?;
-    index_avatar(&input.updated_entry, hash.clone())?;
-    get(hash, GetOptions::default())?.ok_or_else(|| wasm_error!(WasmErrorInner::Guest("updated avatar unavailable".into())))
+    let index = avatar_index(&input.updated_entry);
+    update_indexed(input.original_action_hash, &EntryTypes::Avatar(input.updated_entry), index)
 }
 
+/// Deletes a record and every other version of it that is still indexed, so a delete can't bring an older version back.
 fn delete_record(hash: ActionHash) -> ExternResult<Record> {
     let record = get(hash.clone(), GetOptions::default())?
         .ok_or_else(|| wasm_error!(WasmErrorInner::Guest("record not found".into())))?;
-    delete_entry(hash)?;
+    let mut versions = vec![record.clone()];
+    if let Some((kind, id, link_type)) = index_of(&record)?.into_iter().next() {
+        for other in index_links(kind, &id, link_type)? {
+            if other == hash { continue; }
+            if let Some(other) = get(other, GetOptions::default())? {
+                // Only your own records can be deleted; another agent's record under the same id stays.
+                if other.action().author() == record.action().author() { versions.push(other); }
+            }
+        }
+    }
+    for version in versions {
+        let target = version.action_address().clone();
+        remove_index(index_of(&version)?, &target)?;
+        delete_entry(target)?;
+    }
     Ok(record)
 }
 fn delete_latest(kind: &str, value: &str, link_type: LinkTypes) -> ExternResult<Record> {
@@ -89,15 +180,8 @@ fn delete_latest(kind: &str, value: &str, link_type: LinkTypes) -> ExternResult<
 
 fn create_avatar_detail_record(detail: AvatarDetail) -> ExternResult<Record> {
     let hash = create_entry(EntryTypes::AvatarDetail(detail.clone()))?;
-    index_avatar_detail(&detail, hash.clone())?;
+    add_index(detail_index(&detail), hash.clone())?;
     get(hash, GetOptions::default())?.ok_or_else(|| wasm_error!(WasmErrorInner::Guest("created avatar detail unavailable".into())))
-}
-fn index_avatar_detail(detail: &AvatarDetail, hash: ActionHash) -> ExternResult<()> {
-    index_record("detail-id", &detail.id, hash.clone(), LinkTypes::AvatarDetailById)?;
-    index_record("detail-username", &detail.username, hash.clone(), LinkTypes::AvatarDetailByUsername)?;
-    index_record("detail-email", &detail.email, hash.clone(), LinkTypes::AvatarDetailByEmail)?;
-    index_record("details", "all", hash.clone(), LinkTypes::AllAvatarDetails)?;
-    Ok(())
 }
 #[hdk_extern] pub fn create_entry_avatar_detail(v: AvatarDetail) -> ExternResult<Record> { create_avatar_detail_record(v) }
 #[hdk_extern] pub fn get_entry_avatar_detail(hash: ActionHash) -> ExternResult<Option<Record>> { get(hash, GetOptions::default()) }
@@ -107,23 +191,14 @@ fn index_avatar_detail(detail: &AvatarDetail, hash: ActionHash) -> ExternResult<
 #[hdk_extern] pub fn get_all_avatar_details(_: ()) -> ExternResult<Vec<Record>> { linked_records("details", "all", LinkTypes::AllAvatarDetails) }
 #[derive(Serialize, Deserialize, Debug)]
 pub struct UpdateAvatarDetailInput { pub original_action_hash: ActionHash, pub updated_entry: AvatarDetail }
-#[hdk_extern] pub fn update_entry_avatar_detail(v: UpdateAvatarDetailInput) -> ExternResult<Record> { let hash = update_entry(v.original_action_hash, &EntryTypes::AvatarDetail(v.updated_entry.clone()))?; index_avatar_detail(&v.updated_entry, hash.clone())?; get(hash, GetOptions::default())?.ok_or_else(|| wasm_error!(WasmErrorInner::Guest("updated avatar detail unavailable".into()))) }
+#[hdk_extern] pub fn update_entry_avatar_detail(v: UpdateAvatarDetailInput) -> ExternResult<Record> { let index = detail_index(&v.updated_entry); update_indexed(v.original_action_hash, &EntryTypes::AvatarDetail(v.updated_entry), index) }
 #[hdk_extern] pub fn delete_entry_avatar_detail(hash: ActionHash) -> ExternResult<Record> { delete_record(hash) }
 
 fn value_key(value: &Value) -> String { value.to_string() }
 fn create_holon_record(holon: Holon) -> ExternResult<Record> {
     let hash = create_entry(EntryTypes::Holon(holon.clone()))?;
-    index_holon(&holon, hash.clone())?;
+    add_index(holon_index(&holon), hash.clone())?;
     get(hash, GetOptions::default())?.ok_or_else(|| wasm_error!(WasmErrorInner::Guest("created holon unavailable".into())))
-}
-fn index_holon(holon: &Holon, hash: ActionHash) -> ExternResult<()> {
-    index_record("holon-id", &holon.id, hash.clone(), LinkTypes::HolonById)?;
-    index_record("holon-parent", &value_key(&holon.parent_holon_id), hash.clone(), LinkTypes::HolonByParentId)?;
-    index_record("holon-provider", &value_key(&holon.provider_unique_storage_key), hash.clone(), LinkTypes::HolonByProviderKey)?;
-    index_record("holon-custom", &value_key(&holon.custom_key), hash.clone(), LinkTypes::HolonByCustomKey)?;
-    index_record("holon-metadata", &value_key(&holon.meta_data), hash.clone(), LinkTypes::HolonByMetadata)?;
-    index_record("holons", "all", hash.clone(), LinkTypes::AllHolons)?;
-    Ok(())
 }
 #[hdk_extern] pub fn create_entry_holon(v: Holon) -> ExternResult<Record> { create_holon_record(v) }
 #[hdk_extern] pub fn get_entry_holon(hash: ActionHash) -> ExternResult<Option<Record>> { get(hash, GetOptions::default()) }
@@ -139,7 +214,7 @@ fn index_holon(holon: &Holon, hash: ActionHash) -> ExternResult<()> {
 #[hdk_extern] pub fn save_all_holons(values: Vec<Holon>) -> ExternResult<Vec<Record>> { values.into_iter().map(create_holon_record).collect() }
 #[derive(Serialize, Deserialize, Debug)]
 pub struct UpdateHolonInput { pub original_action_hash: ActionHash, pub updated_entry: Holon }
-#[hdk_extern] pub fn update_entry_holon(v: UpdateHolonInput) -> ExternResult<Record> { let hash = update_entry(v.original_action_hash, &EntryTypes::Holon(v.updated_entry.clone()))?; index_holon(&v.updated_entry, hash.clone())?; get(hash, GetOptions::default())?.ok_or_else(|| wasm_error!(WasmErrorInner::Guest("updated holon unavailable".into()))) }
+#[hdk_extern] pub fn update_entry_holon(v: UpdateHolonInput) -> ExternResult<Record> { let index = holon_index(&v.updated_entry); update_indexed(v.original_action_hash, &EntryTypes::Holon(v.updated_entry), index) }
 #[hdk_extern] pub fn delete_entry_holon(hash: ActionHash) -> ExternResult<Record> { delete_record(hash) }
 #[hdk_extern] pub fn delete_holon_by_id(v: String) -> ExternResult<Record> { delete_latest("holon-id", &v, LinkTypes::HolonById) }
 #[hdk_extern] pub fn delete_holon_by_provider_key(v: String) -> ExternResult<Record> { delete_latest("holon-provider", &v, LinkTypes::HolonByProviderKey) }
@@ -160,6 +235,16 @@ pub struct AvatarCollectionBatchInput {
     #[serde(default)] pub removed: Vec<ActionHash>,
     #[serde(default)] pub updated: Vec<UpdateAvatarInput>,
 }
+/// Follows updates, and updates of updates, to the newest version.
+fn newest_version(mut hash: ActionHash) -> ExternResult<ActionHash> {
+    while let Some(Details::Record(details)) = get_details(hash.clone(), GetOptions::default())? {
+        match details.updates.iter().max_by_key(|update| update.action().timestamp()) {
+            Some(update) => hash = update.as_hash().clone(),
+            None => break,
+        }
+    }
+    Ok(hash)
+}
 #[hdk_extern]
 pub fn get_avatar_collection(collection_anchor: String) -> ExternResult<Vec<Record>> {
     let links = get_links(LinkQuery::try_new(collection_base(&collection_anchor)?, LinkTypes::AllAvatars)?, GetStrategy::default())?;
@@ -167,13 +252,7 @@ pub fn get_avatar_collection(collection_anchor: String) -> ExternResult<Vec<Reco
     for link in links {
         let hash = ActionHash::try_from(link.target).map_err(|_| wasm_error!(WasmErrorInner::Guest("collection target is not an action hash".into())))?;
         // Follow updates so the collection always returns each avatar's latest version.
-        if let Some(details) = get_details(hash.clone(), GetOptions::default())? {
-            let latest = match details {
-                Details::Record(d) => d.updates.iter().max_by_key(|u| u.action().timestamp()).map(|u| u.as_hash().clone()).unwrap_or(hash),
-                _ => hash,
-            };
-            if let Some(record) = get(latest, GetOptions::default())? { records.push(record); }
-        }
+        if let Some(record) = get(newest_version(hash)?, GetOptions::default())? { records.push(record); }
     }
     records.sort_by_key(|record| record.action().timestamp());
     Ok(records)
@@ -185,9 +264,11 @@ pub fn add_avatar_to_collection(input: AvatarCollectionInput) -> ExternResult<()
 }
 #[hdk_extern]
 pub fn remove_avatar_from_collection(input: AvatarCollectionInput) -> ExternResult<()> {
-    let target = AnyLinkableHash::from(input.entry_action_hash);
+    // The caller holds the hash of whichever version it last saw; the link holds the one that was added.
+    let target = newest_version(input.entry_action_hash)?;
     for link in get_links(LinkQuery::try_new(collection_base(&input.collection_anchor)?, LinkTypes::AllAvatars)?, GetStrategy::default())? {
-        if link.target == target { delete_link(link.create_link_hash, GetOptions::default())?; }
+        let Ok(linked) = ActionHash::try_from(link.target) else { continue };
+        if newest_version(linked)? == target { delete_link(link.create_link_hash, GetOptions::default())?; }
     }
     Ok(())
 }

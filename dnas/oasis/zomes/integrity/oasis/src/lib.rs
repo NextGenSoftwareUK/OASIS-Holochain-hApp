@@ -93,14 +93,66 @@ fn validate_entry(entry: EntryTypes, updating: bool) -> ValidateCallbackResult {
     }
 }
 
+/// Only the agent who authored something may change or remove it.
+fn same_author(actor: &AgentPubKey, owner: &AgentPubKey) -> ValidateCallbackResult {
+    if actor == owner {
+        ValidateCallbackResult::Valid
+    } else {
+        ValidateCallbackResult::Invalid("Only the author may change or remove this".into())
+    }
+}
+
+fn require_author_of(actor: &AgentPubKey, original: ActionHash) -> ExternResult<ValidateCallbackResult> {
+    let original = must_get_action(original)?;
+    Ok(same_author(actor, original.action().author()))
+}
+
+/// Links that look a record up by id, name, key or parent may only be made by the record's author.
+/// `AllAvatars` is left out: it also holds collections and HyperNET/ONET presence, which point at others.
+fn is_owned_index(link_type: &LinkTypes) -> bool {
+    !matches!(link_type, LinkTypes::AllAvatars)
+}
+
+fn check_index_link(link_type: &LinkTypes, actor: &AgentPubKey, target: &AnyLinkableHash) -> ExternResult<ValidateCallbackResult> {
+    if !is_owned_index(link_type) {
+        return Ok(ValidateCallbackResult::Valid);
+    }
+    match target.clone().into_action_hash() {
+        Some(hash) => require_author_of(actor, hash),
+        None => Ok(ValidateCallbackResult::Invalid("Index links must point at a record".into())),
+    }
+}
+
+fn valid_then(first: ValidateCallbackResult, next: impl FnOnce() -> ValidateCallbackResult) -> ValidateCallbackResult {
+    match first {
+        ValidateCallbackResult::Valid => next(),
+        other => other,
+    }
+}
+
 #[hdk_extern]
 pub fn validate(op: Op) -> ExternResult<ValidateCallbackResult> {
     let result = match op.flattened::<EntryTypes, LinkTypes>()? {
         FlatOp::CreateEntry(OpEntry::CreateEntry { app_entry, .. }) => validate_entry(app_entry, false),
-        FlatOp::CreateEntry(OpEntry::UpdateEntry { app_entry, .. }) => validate_entry(app_entry, true),
-        FlatOp::Update(OpUpdate::Entry { app_entry, .. }) => validate_entry(app_entry, true),
+        FlatOp::CreateEntry(OpEntry::UpdateEntry { app_entry, action }) => {
+            let owned = require_author_of(action.author(), action.original_action_address.clone())?;
+            valid_then(owned, || validate_entry(app_entry, true))
+        }
+        FlatOp::Update(OpUpdate::Entry { app_entry, action }) => {
+            let owned = require_author_of(action.author(), action.original_action_address.clone())?;
+            valid_then(owned, || validate_entry(app_entry, true))
+        }
         FlatOp::CreateRecord(OpRecord::CreateEntry { app_entry, .. }) => validate_entry(app_entry, false),
-        FlatOp::CreateRecord(OpRecord::UpdateEntry { app_entry, .. }) => validate_entry(app_entry, true),
+        FlatOp::CreateRecord(OpRecord::UpdateEntry { app_entry, action }) => {
+            let owned = require_author_of(action.author(), action.original_action_address.clone())?;
+            valid_then(owned, || validate_entry(app_entry, true))
+        }
+        FlatOp::CreateRecord(OpRecord::DeleteEntry { action, .. }) => require_author_of(action.author(), action.deletes_address.clone())?,
+        FlatOp::Delete(OpDelete { action }) => require_author_of(action.author(), action.deletes_address.clone())?,
+        FlatOp::Link(OpLink::CreateLink { link_type, action }) => check_index_link(&link_type, action.author(), &action.target_address)?,
+        FlatOp::Link(OpLink::DeleteLink { original_action, action, .. }) => same_author(action.author(), original_action.author()),
+        FlatOp::CreateRecord(OpRecord::CreateLink { link_type, action, .. }) => check_index_link(&link_type, action.author(), &action.target_address)?,
+        FlatOp::CreateRecord(OpRecord::DeleteLink { action }) => require_author_of(action.author(), action.link_add_address.clone())?,
         FlatOp::AgentActivity(ref activity) => match activity {
             OpActivity::CreateAgent { action, agent } => {
                 let prev = action.prev_action().ok_or_else(|| wasm_error!(WasmErrorInner::Guest("expected prior action".into())))?.clone();
@@ -120,6 +172,19 @@ pub fn validate(op: Op) -> ExternResult<ValidateCallbackResult> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_author_may_change_a_record() {
+        let author = AgentPubKey::from_raw_36(vec![1; 36]);
+        let other = AgentPubKey::from_raw_36(vec![2; 36]);
+        assert_eq!(same_author(&author, &author), ValidateCallbackResult::Valid);
+        assert!(matches!(same_author(&other, &author), ValidateCallbackResult::Invalid(_)));
+    }
+    #[test]
+    fn collection_and_presence_links_may_point_at_others() {
+        assert!(!is_owned_index(&LinkTypes::AllAvatars));
+        assert!(is_owned_index(&LinkTypes::AvatarById));
+        assert!(is_owned_index(&LinkTypes::HolonByParentId));
+    }
     #[test]
     fn rejects_invalid_hyperdrive_upsert() {
         let m = HyperDriveMutation { operation_id: "op".into(), avatar_id: "a".into(), entity_id: "e".into(), entity_type: "holon".into(), kind: 0, version_id: "v".into(), payload_json: None };
