@@ -134,3 +134,64 @@ async fn another_agent_cannot_change_or_delete_a_record() {
         updated_entry: avatar("owned-1"),
     }).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn updates_leave_one_version_and_delete_removes_all() {
+    let dna = SweetDnaFile::from_bundle(&dna_path()).await.unwrap();
+    let mut conductor = SweetConductor::standard().await;
+    let app = conductor.setup_app("oasis", [&dna]).await.unwrap();
+    let zome = app.into_cells()[0].zome("oasis");
+
+    let mut current: Record = conductor.call(&zome, "create_entry_avatar", avatar("versions-1")).await;
+    for name in ["edge-bob", "edge-carol"] {
+        let mut updated = avatar("versions-1");
+        updated.username = name.into();
+        current = conductor.call(&zome, "update_entry_avatar", oasis::UpdateAvatarInput {
+            original_action_hash: current.action_address().clone(),
+            updated_entry: updated,
+        }).await;
+    }
+
+    let all: Vec<Record> = conductor.call(&zome, "get_all_avatars", ()).await;
+    assert_eq!(all.len(), 1, "every save was listed");
+    let renamed: Option<Record> = conductor.call(&zome, "get_avatar_by_username", "edge-alice".to_string()).await;
+    assert!(renamed.is_none(), "still found by the old username");
+
+    let _: Record = conductor.call(&zome, "delete_avatar_by_id", "versions-1".to_string()).await;
+    let gone: Option<Record> = conductor.call(&zome, "get_avatar_by_id", "versions-1".to_string()).await;
+    assert!(gone.is_none(), "delete brought an older version back");
+    let all: Vec<Record> = conductor.call(&zome, "get_all_avatars", ()).await;
+    assert!(all.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edited_collection_entry_stays_current_and_can_be_removed() {
+    let dna = SweetDnaFile::from_bundle(&dna_path()).await.unwrap();
+    let mut conductor = SweetConductor::standard().await;
+    let app = conductor.setup_app("oasis", [&dna]).await.unwrap();
+    let zome = app.into_cells()[0].zome("oasis");
+
+    let created: Record = conductor.call(&zome, "create_entry_avatar", avatar("member-1")).await;
+    let _: () = conductor.call(&zome, "add_avatar_to_collection", oasis::AvatarCollectionInput {
+        collection_anchor: "friends".into(),
+        entry_action_hash: created.action_address().clone(),
+    }).await;
+    let mut current = created;
+    for _ in 0..2 {
+        current = conductor.call(&zome, "update_entry_avatar", oasis::UpdateAvatarInput {
+            original_action_hash: current.action_address().clone(),
+            updated_entry: avatar("member-1"),
+        }).await;
+    }
+
+    let members: Vec<Record> = conductor.call(&zome, "get_avatar_collection", "friends".to_string()).await;
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].action_address(), current.action_address(), "the collection shows an old version");
+
+    let _: () = conductor.call(&zome, "remove_avatar_from_collection", oasis::AvatarCollectionInput {
+        collection_anchor: "friends".into(),
+        entry_action_hash: current.action_address().clone(),
+    }).await;
+    let members: Vec<Record> = conductor.call(&zome, "get_avatar_collection", "friends".to_string()).await;
+    assert!(members.is_empty(), "the edited entry could not be removed");
+}
