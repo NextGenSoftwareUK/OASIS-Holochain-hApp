@@ -107,3 +107,30 @@ async fn onet_rejects_malformed_records_and_self_frames() {
     }).await;
     assert!(to_self.is_err());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_agent_cannot_change_or_delete_a_record() {
+    let dna = SweetDnaFile::from_bundle(&dna_path()).await.unwrap();
+    let mut conductor = SweetConductor::standard().await;
+    let apps = conductor.setup_apps("oasis", 2, [&dna]).await.unwrap();
+    let ((alice,), (bob,)) = apps.into_tuples();
+
+    let created: Record = conductor.call(&alice.zome("oasis"), "create_entry_avatar", avatar("owned-1")).await;
+    holochain::sweettest::await_consistency([&alice, &bob]).await.unwrap();
+
+    let update: Result<Record, _> = conductor.call_fallible(&bob.zome("oasis"), "update_entry_avatar", oasis::UpdateAvatarInput {
+        original_action_hash: created.action_address().clone(),
+        updated_entry: avatar("owned-1"),
+    }).await;
+    assert!(update.is_err(), "another agent updated the record");
+
+    let delete: Result<Record, _> = conductor
+        .call_fallible(&bob.zome("oasis"), "delete_entry_avatar", created.action_address().clone())
+        .await;
+    assert!(delete.is_err(), "another agent deleted the record");
+
+    let _: Record = conductor.call(&alice.zome("oasis"), "update_entry_avatar", oasis::UpdateAvatarInput {
+        original_action_hash: created.action_address().clone(),
+        updated_entry: avatar("owned-1"),
+    }).await;
+}
