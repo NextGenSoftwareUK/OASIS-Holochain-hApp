@@ -15,6 +15,7 @@ jobs:
               cargo update -p "$crate@$version" || true
             done
           done
+          cargo update -p quinn-proto --precise 0.11.15 || true
           git diff --stat
           for crate in zip quinn-proto rustls opentelemetry_sdk; do echo "== $crate"; grep -A1 "^name = \"$crate\"$" Cargo.lock | grep '^version'; done
       - uses: actions/upload-artifact@v4
