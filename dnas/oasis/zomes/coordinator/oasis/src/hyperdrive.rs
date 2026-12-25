@@ -76,3 +76,80 @@ pub fn get_latest_hyperdrive_entity(input: HyperDriveEntityInput) -> ExternResul
         None => Ok(None),
     }
 }
+
+// Committed holon replicas. The order of versions comes only from the lineage they carry, never from timestamps: a late
+// older save cannot replace a newer version or bring back a deleted record. A delete keeps its version as the head for good;
+// only a save that names it as its predecessor restores the record.
+
+const REPLICA: &str = "holon-replica";
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct HolonReplica {
+    pub operation_id: String,
+    pub avatar_id: String,
+    pub entity_id: String,
+    pub version_id: String,
+    /// Empty for a holon's first version.
+    pub previous_version_id: String,
+    pub version: u32,
+    pub deleted: bool,
+    /// The holon, or for a delete whatever the source sends with it.
+    pub payload_json: String,
+}
+
+fn replica_path(entity_id: &str) -> Path {
+    Path::from(format!("hyperdrive.replicas.{}", entity_id))
+}
+
+/// The newest version this host holds. Each host has its own data set, so only its own writes count.
+#[hdk_extern]
+pub fn get_holon_replica_head(entity_id: String) -> ExternResult<Option<HolonReplica>> {
+    let me = agent_info()?.agent_initial_pubkey;
+    let links = get_links(LinkQuery::try_new(replica_path(&entity_id).path_entry_hash()?,
+        LinkTypes::HyperDriveEntityVersions)?, GetStrategy::Local)?;
+    let mut head: Option<HolonReplica> = None;
+    for link in links.into_iter().filter(|link| link.author == me) {
+        let action_hash = ActionHash::try_from(link.target)
+            .map_err(|_| wasm_error!(WasmErrorInner::Guest("Replica index target is not an action hash".to_string())))?;
+        let record = get(action_hash, GetOptions::local())?.ok_or(wasm_error!(
+            WasmErrorInner::Guest("Indexed holon replica is unavailable".to_string())))?;
+        let entry: HyperDriveMutation = record.entry().to_app_option()
+            .map_err(|error| wasm_error!(WasmErrorInner::Guest(error.to_string())))?
+            .ok_or(wasm_error!(WasmErrorInner::Guest("Holon replica has no entry".to_string())))?;
+        let replica: HolonReplica = serde_json::from_str(entry.payload_json.as_deref().unwrap_or_default())
+            .map_err(|error| wasm_error!(WasmErrorInner::Guest(error.to_string())))?;
+        if head.as_ref().is_none_or(|held| replica.version > held.version) {
+            head = Some(replica);
+        }
+    }
+    Ok(head)
+}
+
+/// Writes the replica only if it is the next version of what this host holds. Returns true when written and false when exactly
+/// this version is already held. Two calls at once cannot both write: the second finds the source chain moved and fails.
+#[hdk_extern]
+pub fn apply_holon_replica(replica: HolonReplica) -> ExternResult<bool> {
+    let next = match get_holon_replica_head(replica.entity_id.clone())? {
+        Some(held) if held.version_id == replica.version_id && held.version == replica.version
+            && held.deleted == replica.deleted && held.payload_json == replica.payload_json => return Ok(false),
+        Some(held) => replica.previous_version_id == held.version_id && Some(replica.version) == held.version.checked_add(1),
+        None => replica.version == 1 && replica.previous_version_id.is_empty(),
+    };
+    if !next {
+        return Err(wasm_error!(WasmErrorInner::Guest("COSMIC_REPLICA_LINEAGE_CONFLICT".to_string())));
+    }
+    let payload = serde_json::to_string(&replica)
+        .map_err(|error| wasm_error!(WasmErrorInner::Guest(error.to_string())))?;
+    let path = replica_path(&replica.entity_id);
+    let action_hash = create_entry(EntryTypes::HyperDriveMutation(HyperDriveMutation {
+        operation_id: replica.operation_id,
+        avatar_id: replica.avatar_id,
+        entity_id: replica.entity_id,
+        entity_type: REPLICA.to_string(),
+        kind: u8::from(replica.deleted),
+        version_id: replica.version_id,
+        payload_json: Some(payload),
+    }))?;
+    create_link(path.path_entry_hash()?, action_hash, LinkTypes::HyperDriveEntityVersions, ())?;
+    Ok(true)
+}
