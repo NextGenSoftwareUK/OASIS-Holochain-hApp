@@ -7,6 +7,10 @@ edition = "2021"
 crate-type = ["cdylib", "rlib"]
 name = "oasis"
 
+[features]
+# Adds a function the tests need to act as an agent running a changed app. Never on in a released build.
+test_links = []
+
 [dependencies]
 hdk = { workspace = true }
 

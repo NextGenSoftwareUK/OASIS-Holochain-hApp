@@ -75,34 +75,41 @@ fn add_index(index: Vec<Index>, target: ActionHash) -> ExternResult<()> {
 }
 
 fn remove_index(index: Vec<Index>, target: &ActionHash) -> ExternResult<()> {
+    let me = agent_info()?.agent_initial_pubkey;
     let target = AnyLinkableHash::from(target.clone());
     for (kind, value, link_type) in index {
         for link in get_links(LinkQuery::try_new(index_base(kind, &value)?, link_type)?, GetStrategy::default())? {
-            if link.target == target { delete_link(link.create_link_hash, GetOptions::default())?; }
+            // Only a link's author may delete it, and only the record's author's links count (see index_records).
+            if link.target == target && link.author == me { delete_link(link.create_link_hash, GetOptions::default())?; }
         }
     }
     Ok(())
 }
 
-/// The live records under one index address, newest first.
-fn index_links(kind: &str, value: &str, link_type: LinkTypes) -> ExternResult<Vec<ActionHash>> {
+/// The live records under one index address, newest first. A link counts only when the record's own author made it: anyone
+/// can add an `AllAvatars` link, and such a link must not stop a listing or put an old version in place of the newest.
+fn index_records(kind: &str, value: &str, link_type: LinkTypes) -> ExternResult<Vec<Record>> {
     let mut links = get_links(LinkQuery::try_new(index_base(kind, value)?, link_type)?, GetStrategy::default())?;
     links.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
-    links.into_iter()
-        .map(|link| ActionHash::try_from(link.target).map_err(|_| wasm_error!(WasmErrorInner::Guest("index target is not an action hash".into()))))
-        .collect()
+    let (mut authors, mut inputs) = (Vec::new(), Vec::new());
+    for link in links {
+        let Ok(hash) = ActionHash::try_from(link.target) else { continue };
+        authors.push(link.author);
+        inputs.push(GetInput::new(hash.into(), GetOptions::default()));
+    }
+    if inputs.is_empty() { return Ok(Vec::new()); }
+    Ok(HDK.with(|hdk| hdk.borrow().get(inputs))?.into_iter().zip(authors)
+        .filter_map(|(record, author)| record.filter(|record| record.action().author() == &author))
+        .collect())
 }
 
 /// The newest version each author has of each record under an index address, oldest first. Data written before updates
 /// removed their old index entries still has several versions linked, so they are reduced here. Authors are kept apart, so
 /// another agent's record under the same id never takes the place of yours.
 fn linked_records(kind: &str, value: &str, link_type: LinkTypes) -> ExternResult<Vec<Record>> {
-    let hashes = index_links(kind, value, link_type)?;
-    if hashes.is_empty() { return Ok(Vec::new()); }
-    let inputs = hashes.into_iter().map(|hash| GetInput::new(hash.into(), GetOptions::default())).collect();
     let mut seen = std::collections::HashSet::new();
     let mut records = Vec::new();
-    for record in HDK.with(|hdk| hdk.borrow().get(inputs))?.into_iter().flatten() {
+    for record in index_records(kind, value, link_type)? {
         let identity = index_of(&record)?.into_iter().next().map(|(_, id, _)| (record.action().author().clone(), id));
         if identity.map_or(true, |identity| seen.insert(identity)) { records.push(record); }
     }
@@ -117,10 +124,7 @@ fn own_latest(kind: &str, value: &str, link_type: LinkTypes) -> ExternResult<Opt
 }
 
 fn latest(kind: &str, value: &str, link_type: LinkTypes) -> ExternResult<Option<Record>> {
-    for hash in index_links(kind, value, link_type)? {
-        if let Some(record) = get(hash, GetOptions::default())? { return Ok(Some(record)); }
-    }
-    Ok(None)
+    Ok(index_records(kind, value, link_type)?.into_iter().next())
 }
 
 /// Updates a record and moves its index entries to the new version.
@@ -235,12 +239,10 @@ fn delete_record(hash: ActionHash) -> ExternResult<Record> {
         .ok_or_else(|| wasm_error!(WasmErrorInner::Guest("record not found".into())))?;
     let mut versions = vec![record.clone()];
     if let Some((kind, id, link_type)) = index_of(&record)?.into_iter().next() {
-        for other in index_links(kind, &id, link_type)? {
-            if other == hash { continue; }
-            if let Some(other) = get(other, GetOptions::default())? {
-                // Only your own records can be deleted; another agent's record under the same id stays.
-                if other.action().author() == record.action().author() { versions.push(other); }
-            }
+        for other in index_records(kind, &id, link_type)? {
+            if other.action_address() == &hash { continue; }
+            // Only your own records can be deleted; another agent's record under the same id stays.
+            if other.action().author() == record.action().author() { versions.push(other); }
         }
     }
     for version in versions {
@@ -285,6 +287,14 @@ fn create_avatar_detail_record(detail: AvatarDetail) -> ExternResult<Record> {
 pub struct UpdateAvatarDetailInput { pub original_action_hash: ActionHash, pub updated_entry: AvatarDetail }
 #[hdk_extern] pub fn update_entry_avatar_detail(v: UpdateAvatarDetailInput) -> ExternResult<Record> { let index = detail_index(&v.updated_entry); update_indexed(v.original_action_hash, &EntryTypes::AvatarDetail(v.updated_entry), index) }
 #[hdk_extern] pub fn delete_entry_avatar_detail(hash: ActionHash) -> ExternResult<Record> { delete_record(hash) }
+
+/// Makes an `AllAvatars` link the way another agent's own build could. Only in the test build, never in the released app.
+#[cfg(feature = "test_links")]
+#[hdk_extern]
+pub fn test_add_link(input: (String, AnyLinkableHash, String)) -> ExternResult<ActionHash> {
+    let (path, target, tag) = input;
+    create_link(Path::from(path).path_entry_hash()?, target, LinkTypes::AllAvatars, LinkTag::new(tag.into_bytes()))
+}
 
 fn value_key(value: &Value) -> String { value.to_string() }
 fn create_holon_record(holon: Holon) -> ExternResult<Record> {
@@ -343,7 +353,8 @@ pub fn get_avatar_collection(collection_anchor: String) -> ExternResult<Vec<Reco
     let links = get_links(LinkQuery::try_new(collection_base(&collection_anchor)?, LinkTypes::AllAvatars)?, GetStrategy::default())?;
     let mut records = Vec::new();
     for link in links {
-        let hash = ActionHash::try_from(link.target).map_err(|_| wasm_error!(WasmErrorInner::Guest("collection target is not an action hash".into())))?;
+        // Anyone can add a link here, so one that does not point at a record is passed over.
+        let Ok(hash) = ActionHash::try_from(link.target) else { continue };
         // Follow updates so the collection always returns each avatar's latest version.
         if let Some(record) = get(newest_version(hash)?, GetOptions::default())? { records.push(record); }
     }
@@ -359,9 +370,16 @@ pub fn add_avatar_to_collection(input: AvatarCollectionInput) -> ExternResult<()
 pub fn remove_avatar_from_collection(input: AvatarCollectionInput) -> ExternResult<()> {
     // The caller holds the hash of whichever version it last saw; the link holds the one that was added.
     let target = newest_version(input.entry_action_hash)?;
+    let me = agent_info()?.agent_initial_pubkey;
+    let (mut removed, mut others) = (false, false);
     for link in get_links(LinkQuery::try_new(collection_base(&input.collection_anchor)?, LinkTypes::AllAvatars)?, GetStrategy::default())? {
         let Ok(linked) = ActionHash::try_from(link.target) else { continue };
-        if newest_version(linked)? == target { delete_link(link.create_link_hash, GetOptions::default())?; }
+        if newest_version(linked)? != target { continue; }
+        if link.author == me { delete_link(link.create_link_hash, GetOptions::default())?; removed = true; } else { others = true; }
+    }
+    // Only the agent that added it can take it out again.
+    if others && !removed {
+        return Err(wasm_error!(WasmErrorInner::Guest("another agent added this avatar to the collection".into())));
     }
     Ok(())
 }

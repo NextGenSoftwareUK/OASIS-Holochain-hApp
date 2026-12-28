@@ -48,7 +48,10 @@ pub(crate) fn session_base(session: &str) -> ExternResult<EntryHash> {
 pub(crate) fn session_links(session: &str) -> ExternResult<Vec<Link>> {
     // Reuses an existing link type so the integrity zome (and the DNA hash) doesn't change; the base path keeps
     // these links apart from everything else.
-    get_links(LinkQuery::try_new(session_base(session)?, LinkTypes::AllAvatars)?, GetStrategy::Network)
+    let mut links = get_links(LinkQuery::try_new(session_base(session)?, LinkTypes::AllAvatars)?, GetStrategy::Network)?;
+    // Agents announce themselves only. A link one agent made for another is false, and that agent could not delete it.
+    links.retain(|link| link.target == AnyLinkableHash::from(link.author.clone()));
+    Ok(links)
 }
 
 fn now_micros() -> ExternResult<i64> {

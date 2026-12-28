@@ -380,3 +380,62 @@ async fn another_agent_cannot_replace_hide_or_bring_back_records() {
     let stored: Option<Record> = conductor.call(&mine, "get_hyperdrive_mutation", "copied-op".to_string()).await;
     assert_eq!(stored.unwrap().action_address(), applied.action_address());
 }
+
+// A stranger can link anything under the shared addresses. None of it may stop, hide or misname what the owner does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_strangers_links_do_not_get_in_the_way() {
+    let test_dna = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../workdir/oasis-test.dna");
+    let dna = SweetDnaFile::from_bundle(&test_dna).await.unwrap();
+    let mut conductor = SweetConductor::standard().await;
+    let apps = conductor.setup_apps("oasis", 2, [&dna]).await.unwrap();
+    let ((alice,), (bob,)) = apps.into_tuples();
+    let (mine, theirs) = (alice.zome("oasis"), bob.zome("oasis"));
+    let record = |hash: &ActionHash| AnyLinkableHash::from(hash.clone());
+    let agent = || AnyLinkableHash::from(alice.agent_pubkey().clone());
+
+    let first: Record = conductor.call(&mine, "create_entry_avatar", avatar("crowded")).await;
+    holochain::sweettest::await_consistency([&alice, &bob]).await.unwrap();
+    for (path, target, tag) in [
+        ("oasis.avatars.all", record(first.action_address()), ""),
+        ("oasis.avatars.all", agent(), ""),
+        ("oasis.avatar-collection.crowd", record(first.action_address()), ""),
+        ("oasis.avatar-collection.crowd", agent(), ""),
+        ("hypernet.session.room", agent(), "not alice"),
+    ] {
+        let _: ActionHash = conductor.call(&theirs, "test_add_link", (path.to_string(), target, tag.to_string())).await;
+    }
+    holochain::sweettest::await_consistency([&alice, &bob]).await.unwrap();
+
+    let second: Record = conductor.call(&mine, "update_entry_avatar", oasis::UpdateAvatarInput {
+        original_action_hash: first.action_address().clone(),
+        updated_entry: avatar("crowded"),
+    }).await;
+    // The old version linked again after the update is not shown in place of the new one.
+    holochain::sweettest::await_consistency([&alice, &bob]).await.unwrap();
+    let again = ("oasis.avatars.all".to_string(), record(first.action_address()), String::new());
+    let _: ActionHash = conductor.call(&theirs, "test_add_link", again).await;
+    holochain::sweettest::await_consistency([&alice, &bob]).await.unwrap();
+    let all: Vec<Record> = conductor.call(&mine, "get_all_avatars", ()).await;
+    assert_eq!(all.iter().map(|r| r.action_address()).collect::<Vec<_>>(), vec![second.action_address()]);
+
+    // Alice can take out what she added; Bob's own entry stays.
+    let member = || oasis::AvatarCollectionInput { collection_anchor: "crowd".into(), entry_action_hash: second.action_address().clone() };
+    let _: () = conductor.call(&mine, "add_avatar_to_collection", member()).await;
+    let _: () = conductor.call(&mine, "remove_avatar_from_collection", member()).await;
+    let left: Vec<Record> = conductor.call(&mine, "get_avatar_collection", "crowd".to_string()).await;
+    assert_eq!(left.len(), 1);
+    let refused: Result<(), _> = conductor.call_fallible(&mine, "remove_avatar_from_collection", member()).await;
+    assert!(refused.is_err(), "removing another agent's entry looked like it worked");
+
+    // Nobody can announce Alice in a session, or stop her joining and leaving it.
+    let join = |name: &str| oasis::hypernet::HyperNETJoinInput { session: "room".into(), player_name: name.into() };
+    let before: Vec<oasis::hypernet::HyperNETPeer> = conductor.call(&theirs, "hypernet_join", join("Bob")).await;
+    assert_eq!(before.len(), 1, "a stranger announced Alice");
+    let joined: Vec<oasis::hypernet::HyperNETPeer> = conductor.call(&mine, "hypernet_join", join("Alice")).await;
+    assert_eq!(joined.iter().find(|p| p.agent == *alice.agent_pubkey()).unwrap().player_name, "Alice");
+    let _: () = conductor.call(&mine, "hypernet_leave", "room".to_string()).await;
+
+    let _: Record = conductor.call(&mine, "delete_avatar_by_id", "crowded".to_string()).await;
+    let gone: Vec<Record> = conductor.call(&mine, "get_all_avatars", ()).await;
+    assert!(gone.is_empty());
+}
