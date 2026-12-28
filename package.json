@@ -7,7 +7,7 @@
   "scripts": {
     "start": "AGENTS=2 npm run network",
     "network": "hc s clean && npm run build:happ && UI_PORT=8888 concurrently \"npm start -w ui\" \"npm run launch:happ\" \"holochain-playground\"",
-    "test": "cargo test -p oasis_integrity --lib && npm run build:test-dna && npm run build:happ && cargo test -p oasis --test sweettest",
+    "test": "cargo test -p oasis_integrity -p oasis --lib && npm run build:test-dna && npm run build:happ && cargo test -p oasis --test sweettest",
     "launch:happ": "echo \"pass\" | RUST_LOG=warn hc launch --piped -n $AGENTS workdir/oasis.happ --ui-port $UI_PORT network mdns",
     "package": "npm run build:happ && npm run package -w ui && hc web-app pack workdir --recursive",
     "build:happ": "npm run build:zomes && hc dna pack dnas/oasis/workdir && hc app pack workdir",
