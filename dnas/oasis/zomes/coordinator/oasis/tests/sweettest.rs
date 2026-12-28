@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use holochain::sweettest::{SweetConductor, SweetDnaFile};
 use hdk::prelude::*;
-use oasis_integrity::{Avatar, HyperDriveMutation};
+use oasis_integrity::{Avatar, AvatarDetail, Holon, HyperDriveMutation};
 
 fn avatar(id: &str) -> Avatar {
     Avatar {
@@ -33,9 +33,32 @@ async fn provider_contract_runs_in_holochain_07_conductor() {
         entity_type: "holon".into(), kind: 0, version_id: "version-1".into(), payload_json: Some("{}".into()),
     };
     let first: Record = conductor.call(&zome, "apply_hyperdrive_mutation", replayable.clone()).await;
-    let replay: Record = conductor.call(&zome, "apply_hyperdrive_mutation", replayable).await;
+    let replay: Record = conductor.call(&zome, "apply_hyperdrive_mutation", replayable.clone()).await;
     assert_eq!(first.action_address(), replay.action_address());
     assert_ne!(created.action_address(), first.action_address());
+
+    let mut conflicting = replayable.clone();
+    conflicting.version_id = "version-conflict".into();
+    conflicting.payload_json = Some("{\"changed\":true}".into());
+    let rejected = conductor.call_fallible::<_, Record>(
+        &zome, "apply_hyperdrive_mutation", conflicting).await;
+    let error = rejected.expect_err("a different mutation cannot reuse the operation ID");
+    assert!(format!("{error:?}").contains("already bound to a different mutation"));
+
+    let stored: Option<Record> = conductor.call(
+        &zome, "get_hyperdrive_mutation", replayable.operation_id.clone()).await;
+    let stored = stored.expect("original mutation must remain indexed");
+    assert_eq!(stored.action_address(), first.action_address());
+    let payload: HyperDriveMutation = stored.entry().to_app_option().unwrap().unwrap();
+    assert!(payload == replayable, "original mutation content changed");
+
+    let latest: Option<Record> = conductor.call(&zome, "get_latest_hyperdrive_entity",
+        serde_json::json!({
+            "avatar_id": &replayable.avatar_id,
+            "entity_type": &replayable.entity_type,
+            "entity_id": &replayable.entity_id,
+        })).await;
+    assert_eq!(latest.unwrap().action_address(), first.action_address());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -194,4 +217,166 @@ async fn an_edited_collection_entry_stays_current_and_can_be_removed() {
     }).await;
     let members: Vec<Record> = conductor.call(&zome, "get_avatar_collection", "friends".to_string()).await;
     assert!(members.is_empty(), "the edited entry could not be removed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn identity_deletion_removes_prior_revisions_and_avatar_detail() {
+    let dna = SweetDnaFile::from_bundle(&dna_path()).await.unwrap();
+    let mut conductor = SweetConductor::standard().await;
+    let app = conductor.setup_app("oasis", [&dna]).await.unwrap();
+    let cell = &app.into_cells()[0];
+    let zome = cell.zome("oasis");
+
+    #[derive(Debug, Serialize)]
+    struct Update<T> {
+        original_action_hash: ActionHash,
+        updated_entry: T,
+    }
+
+    let original: Record = conductor.call(&zome, "create_entry_avatar", avatar("avatar-delete")).await;
+    let mut updated_avatar = avatar("avatar-delete");
+    updated_avatar.username = "renamed-avatar".into();
+    let updated: Record = conductor.call(&zome, "update_entry_avatar", Update {
+        original_action_hash: original.action_address().clone(),
+        updated_entry: updated_avatar,
+    }).await;
+    let detail = AvatarDetail {
+        id: "avatar-delete".into(),
+        username: "renamed-avatar".into(),
+        email: "edge@example.test".into(),
+        fields: Default::default(),
+    };
+    let _: Record = conductor.call(&zome, "create_entry_avatar_detail", detail).await;
+    let _: Record = conductor.call(&zome, "create_entry_avatar", avatar("avatar-keep")).await;
+    let deleted: Record = conductor.call(&zome, "delete_avatar_by_id", "avatar-delete").await;
+    assert_eq!(deleted.action_address(), updated.action_address());
+    let avatar: Option<Record> = conductor.call(&zome, "get_avatar_by_id", "avatar-delete").await;
+    let detail: Option<Record> = conductor.call(&zome, "get_avatar_detail_by_id", "avatar-delete").await;
+    let kept: Option<Record> = conductor.call(&zome, "get_avatar_by_id", "avatar-keep").await;
+    assert!(avatar.is_none());
+    assert!(detail.is_none());
+    assert!(kept.is_some());
+
+    let holon: Holon = serde_json::from_value(serde_json::json!({"id": "holon-delete"})).unwrap();
+    let original: Record = conductor.call(&zome, "create_entry_holon", holon).await;
+    let updated_holon: Holon = serde_json::from_value(serde_json::json!({
+        "id": "holon-delete", "name": "updated"
+    })).unwrap();
+    let updated: Record = conductor.call(&zome, "update_entry_holon", Update {
+        original_action_hash: original.action_address().clone(),
+        updated_entry: updated_holon,
+    }).await;
+    let kept_holon: Holon = serde_json::from_value(serde_json::json!({"id": "holon-keep"})).unwrap();
+    let kept: Record = conductor.call(&zome, "create_entry_holon", kept_holon).await;
+    let before: Vec<Record> = conductor.call(&zome, "get_all_holons", ()).await;
+    assert_eq!(
+        before.iter().map(Record::action_address).collect::<Vec<_>>(),
+        vec![updated.action_address(), kept.action_address()]
+    );
+    let deleted: Record = conductor.call(&zome, "delete_holon_by_id", "holon-delete").await;
+    assert_eq!(deleted.action_address(), updated.action_address());
+    let holon: Option<Record> = conductor.call(&zome, "get_holon_by_id", "holon-delete").await;
+    let all: Vec<Record> = conductor.call(&zome, "get_all_holons", ()).await;
+    assert!(holon.is_none());
+    assert_eq!(all.iter().map(Record::action_address).collect::<Vec<_>>(), vec![kept.action_address()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn conductor_rejects_wallet_credentials_without_changing_public_avatar() {
+    use serde_json::json;
+
+    let dna = SweetDnaFile::from_bundle(&dna_path()).await.unwrap();
+    let mut conductor = SweetConductor::standard().await;
+    let app = conductor.setup_app("oasis", [&dna]).await.unwrap();
+    let cells = app.into_cells();
+    let zome = cells[0].zome("oasis");
+
+    let mut rejected_avatar = avatar("wallet-rejected");
+    rejected_avatar.fields.insert("provider_wallets".into(), json!({
+        "HoloOASIS": [{ "PrivateKey": "synthetic-only" }]
+    }));
+    for function in ["create_entry_avatar", "create_avatar"] {
+        let rejected = conductor.call_fallible::<_, Record>(&zome, function, rejected_avatar.clone()).await;
+        assert!(format!("{:?}", rejected.expect_err("private key must be rejected"))
+            .contains("cannot store wallet signing credentials"));
+    }
+    let absent: Option<Record> = conductor.call(&zome, "get_avatar_by_id", "wallet-rejected".to_string()).await;
+    assert!(absent.is_none());
+
+    let mut public = avatar("wallet-public");
+    public.fields.insert("provider_wallets".into(), json!({
+        "HoloOASIS": [{ "WalletAddress": "public-test-address" }]
+    }));
+    let created: Record = conductor.call(&zome, "create_entry_avatar", public.clone()).await;
+    let mut unsafe_update = public;
+    unsafe_update.fields.insert("provider_wallets".into(), json!(json!({
+        "HoloOASIS": [{ "secret_recovery_phrase": "synthetic-only" }]
+    }).to_string()));
+    #[derive(Debug, Serialize)]
+    struct Update {
+        original_action_hash: ActionHash,
+        updated_entry: Avatar,
+    }
+    let input = Update {
+        original_action_hash: created.action_address().clone(),
+        updated_entry: unsafe_update,
+    };
+    let rejected = conductor.call_fallible::<_, Record>(&zome, "update_entry_avatar", input).await;
+    assert!(format!("{:?}", rejected.expect_err("recovery phrase must be rejected"))
+        .contains("cannot store wallet signing credentials"));
+    let unchanged: Option<Record> = conductor.call(&zome, "get_avatar_by_id", "wallet-public".to_string()).await;
+    assert_eq!(unchanged.unwrap().action_address(), created.action_address());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_agent_cannot_replace_hide_or_bring_back_records() {
+    let dna = SweetDnaFile::from_bundle(&dna_path()).await.unwrap();
+    let mut conductor = SweetConductor::standard().await;
+    let apps = conductor.setup_apps("oasis", 2, [&dna]).await.unwrap();
+    let ((alice,), (bob,)) = apps.into_tuples();
+    let (mine, theirs) = (alice.zome("oasis"), bob.zome("oasis"));
+    let holon = |name: &str| -> Holon { serde_json::from_value(serde_json::json!({"id": "shared-id", "name": name})).unwrap() };
+    let authors = |records: &[Record]| records.iter().map(|r| r.action().author().clone()).collect::<Vec<_>>();
+
+    // Alice saves twice, then Bob saves under the same id, so his is the newest.
+    let _: Record = conductor.call(&mine, "create_entry_holon", holon("old")).await;
+    let newest: Record = conductor.call(&mine, "create_entry_holon", holon("new")).await;
+    holochain::sweettest::await_consistency([&alice, &bob]).await.unwrap();
+    let _: Record = conductor.call(&theirs, "create_entry_holon", holon("bob's")).await;
+    holochain::sweettest::await_consistency([&alice, &bob]).await.unwrap();
+    for (function, input) in [("get_holons_by_id", Some("shared-id")), ("get_all_holons", None)] {
+        let found: Vec<Record> = match input {
+            Some(id) => conductor.call(&mine, function, id.to_string()).await,
+            None => conductor.call(&mine, function, ()).await,
+        };
+        assert_eq!(authors(&found), vec![alice.agent_pubkey().clone(), bob.agent_pubkey().clone()], "{function}");
+        assert_eq!(found[0].action_address(), newest.action_address(), "{function} gave an old version");
+    }
+
+    // Bob may not remove Alice's newest record, which would bring her older one back, nor a link she made.
+    let deleted: Result<Record, _> = conductor.call_fallible(&theirs, "delete_entry_holon", newest.action_address().clone()).await;
+    assert!(deleted.is_err(), "another agent deleted the newest version");
+    let member: Record = conductor.call(&mine, "create_entry_avatar", avatar("linked-1")).await;
+    let link = || oasis::AvatarCollectionInput { collection_anchor: "linked".into(), entry_action_hash: member.action_address().clone() };
+    let _: () = conductor.call(&mine, "add_avatar_to_collection", link()).await;
+    holochain::sweettest::await_consistency([&alice, &bob]).await.unwrap();
+    let unlinked: Result<(), _> = conductor.call_fallible(&theirs, "remove_avatar_from_collection", link()).await;
+    assert!(unlinked.is_err(), "another agent removed a link");
+
+    // Alice's delete removes every version of hers and is not stopped by Bob's.
+    let _: Record = conductor.call(&mine, "delete_holon_by_id", "shared-id".to_string()).await;
+    let left: Vec<Record> = conductor.call(&mine, "get_holons_by_id", "shared-id".to_string()).await;
+    assert_eq!(authors(&left), vec![bob.agent_pubkey().clone()]);
+
+    // An operation id Bob copied is not taken for Alice's delivery.
+    let mutation = HyperDriveMutation {
+        operation_id: "copied-op".into(), avatar_id: "a".into(), entity_id: "e".into(),
+        entity_type: "holon".into(), kind: 1, version_id: "v".into(), payload_json: None,
+    };
+    let _: Record = conductor.call(&theirs, "apply_hyperdrive_mutation", mutation.clone()).await;
+    holochain::sweettest::await_consistency([&alice, &bob]).await.unwrap();
+    let applied: Record = conductor.call(&mine, "apply_hyperdrive_mutation", mutation).await;
+    assert_eq!(applied.action().author(), alice.agent_pubkey());
+    let stored: Option<Record> = conductor.call(&mine, "get_hyperdrive_mutation", "copied-op".to_string()).await;
+    assert_eq!(stored.unwrap().action_address(), applied.action_address());
 }

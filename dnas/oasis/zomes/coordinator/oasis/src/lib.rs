@@ -93,19 +93,27 @@ fn index_links(kind: &str, value: &str, link_type: LinkTypes) -> ExternResult<Ve
         .collect()
 }
 
-/// The newest version of each record under an index address, oldest first. Data written before updates removed their old
-/// index entries still has several versions linked, so they are reduced by id here.
+/// The newest version each author has of each record under an index address, oldest first. Data written before updates
+/// removed their old index entries still has several versions linked, so they are reduced here. Authors are kept apart, so
+/// another agent's record under the same id never takes the place of yours.
 fn linked_records(kind: &str, value: &str, link_type: LinkTypes) -> ExternResult<Vec<Record>> {
+    let hashes = index_links(kind, value, link_type)?;
+    if hashes.is_empty() { return Ok(Vec::new()); }
+    let inputs = hashes.into_iter().map(|hash| GetInput::new(hash.into(), GetOptions::default())).collect();
     let mut seen = std::collections::HashSet::new();
     let mut records = Vec::new();
-    for hash in index_links(kind, value, link_type)? {
-        if let Some(record) = get(hash, GetOptions::default())? {
-            let identity = index_of(&record)?.into_iter().next().map(|(_, id, _)| id);
-            if identity.map_or(true, |id| seen.insert(id)) { records.push(record); }
-        }
+    for record in HDK.with(|hdk| hdk.borrow().get(inputs))?.into_iter().flatten() {
+        let identity = index_of(&record)?.into_iter().next().map(|(_, id, _)| (record.action().author().clone(), id));
+        if identity.map_or(true, |identity| seen.insert(identity)) { records.push(record); }
     }
     records.sort_by_key(|record| record.action().timestamp());
     Ok(records)
+}
+
+/// The newest record under an index address that this agent wrote: the only kind it can delete.
+fn own_latest(kind: &str, value: &str, link_type: LinkTypes) -> ExternResult<Option<Record>> {
+    let me = agent_info()?.agent_initial_pubkey;
+    Ok(linked_records(kind, value, link_type)?.into_iter().filter(|record| record.action().author() == &me).last())
 }
 
 fn latest(kind: &str, value: &str, link_type: LinkTypes) -> ExternResult<Option<Record>> {
@@ -127,7 +135,75 @@ fn update_indexed(original: ActionHash, entry: &EntryTypes, index: Vec<Index>) -
     get(hash, GetOptions::default())?.ok_or_else(|| wasm_error!(WasmErrorInner::Guest("updated record unavailable".into())))
 }
 
+fn wallet_field_contains_credentials(field: &Value) -> ExternResult<bool> {
+    let decoded;
+    let field = match field {
+        Value::String(text) if text.trim().is_empty() => return Ok(false),
+        Value::String(text) => {
+            decoded = serde_json::from_str(text)
+                .map_err(|_| wasm_error!(WasmErrorInner::Guest("invalid provider wallet JSON".into())))?;
+            &decoded
+        }
+        other => other,
+    };
+
+    let mut pending = vec![field];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Array(values) => pending.extend(values),
+            Value::Object(fields) => {
+                for (key, value) in fields {
+                    let credential = ["privateKey", "private_key", "secretRecoveryPhrase", "secret_recovery_phrase"]
+                        .iter()
+                        .any(|name| key.eq_ignore_ascii_case(name));
+                    if credential && !value.is_null() && value.as_str() != Some("") {
+                        return Ok(true);
+                    }
+                    pending.push(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
+fn require_public_avatar_wallets(avatar: &Avatar) -> ExternResult<()> {
+    for key in ["provider_wallets", "providerWallets", "ProviderWallets"] {
+        if let Some(field) = avatar.fields.get(key) {
+            if wallet_field_contains_credentials(field)? {
+                return Err(wasm_error!(WasmErrorInner::Guest(
+                    "HoloOASIS public avatar entries cannot store wallet signing credentials".into()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod public_avatar_wallet_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn checks_structured_and_serialized_wallets() {
+        let private_key = json!({ "HoloOASIS": [{ "PrivateKey": "synthetic-only" }] });
+        let recovery = json!({ "HoloOASIS": [{ "secret_recovery_phrase": "synthetic-only" }] });
+        for wallets in [private_key, recovery] {
+            assert!(wallet_field_contains_credentials(&wallets).unwrap());
+            assert!(wallet_field_contains_credentials(&Value::String(wallets.to_string())).unwrap());
+        }
+
+        let public = json!({ "HoloOASIS": [{ "WalletAddress": "public-test-address", "privateKey": null, "SecretRecoveryPhrase": "" }] });
+        assert!(!wallet_field_contains_credentials(&public).unwrap());
+        assert!(!wallet_field_contains_credentials(&Value::String(public.to_string())).unwrap());
+        assert!(wallet_field_contains_credentials(&Value::String("{".into())).is_err());
+    }
+}
+
 fn create_avatar_record(avatar: Avatar) -> ExternResult<Record> {
+    require_public_avatar_wallets(&avatar)?;
     let hash = create_entry(EntryTypes::Avatar(avatar.clone()))?;
     add_index(avatar_index(&avatar), hash.clone())?;
     get(hash, GetOptions::default())?.ok_or_else(|| wasm_error!(WasmErrorInner::Guest("created avatar unavailable".into())))
@@ -138,12 +214,17 @@ fn create_avatar_record(avatar: Avatar) -> ExternResult<Record> {
 #[hdk_extern] pub fn get_avatar_by_id(value: String) -> ExternResult<Option<Record>> { latest("avatar-id", &value, LinkTypes::AvatarById) }
 #[hdk_extern] pub fn get_avatar_by_username(value: String) -> ExternResult<Option<Record>> { latest("avatar-username", &value, LinkTypes::AvatarByUsername) }
 #[hdk_extern] pub fn get_avatar_by_email(value: String) -> ExternResult<Option<Record>> { latest("avatar-email", &value, LinkTypes::AvatarByEmail) }
+// Every author's newest record, oldest first, so a caller can keep the ones written by agents it trusts.
+#[hdk_extern] pub fn get_avatars_by_id(value: String) -> ExternResult<Vec<Record>> { linked_records("avatar-id", &value, LinkTypes::AvatarById) }
+#[hdk_extern] pub fn get_avatars_by_username(value: String) -> ExternResult<Vec<Record>> { linked_records("avatar-username", &value, LinkTypes::AvatarByUsername) }
+#[hdk_extern] pub fn get_avatars_by_email(value: String) -> ExternResult<Vec<Record>> { linked_records("avatar-email", &value, LinkTypes::AvatarByEmail) }
 #[hdk_extern] pub fn get_all_avatars(_: ()) -> ExternResult<Vec<Record>> { linked_records("avatars", "all", LinkTypes::AllAvatars) }
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct UpdateAvatarInput { pub original_action_hash: ActionHash, pub updated_entry: Avatar }
 #[hdk_extern]
 pub fn update_entry_avatar(input: UpdateAvatarInput) -> ExternResult<Record> {
+    require_public_avatar_wallets(&input.updated_entry)?;
     let index = avatar_index(&input.updated_entry);
     update_indexed(input.original_action_hash, &EntryTypes::Avatar(input.updated_entry), index)
 }
@@ -170,11 +251,19 @@ fn delete_record(hash: ActionHash) -> ExternResult<Record> {
     Ok(record)
 }
 fn delete_latest(kind: &str, value: &str, link_type: LinkTypes) -> ExternResult<Record> {
-    let record = latest(kind, value, link_type)?.ok_or_else(|| wasm_error!(WasmErrorInner::Guest("record not found".into())))?;
+    let record = own_latest(kind, value, link_type)?.ok_or_else(|| wasm_error!(WasmErrorInner::Guest("record not found".into())))?;
     delete_record(record.action_address().clone())
 }
 #[hdk_extern] pub fn delete_entry_avatar(hash: ActionHash) -> ExternResult<Record> { delete_record(hash) }
-#[hdk_extern] pub fn delete_avatar_by_id(v: String) -> ExternResult<Record> { delete_latest("avatar-id", &v, LinkTypes::AvatarById) }
+#[hdk_extern]
+pub fn delete_avatar_by_id(id: String) -> ExternResult<Record> {
+    let avatar = own_latest("avatar-id", &id, LinkTypes::AvatarById)?
+        .ok_or_else(|| wasm_error!(WasmErrorInner::Guest("avatar not found".into())))?;
+    if let Some(detail) = own_latest("detail-id", &id, LinkTypes::AvatarDetailById)? {
+        delete_record(detail.action_address().clone())?;
+    }
+    delete_record(avatar.action_address().clone())
+}
 #[hdk_extern] pub fn delete_avatar_by_username(v: String) -> ExternResult<Record> { delete_latest("avatar-username", &v, LinkTypes::AvatarByUsername) }
 #[hdk_extern] pub fn delete_avatar_by_email(v: String) -> ExternResult<Record> { delete_latest("avatar-email", &v, LinkTypes::AvatarByEmail) }
 
@@ -188,6 +277,9 @@ fn create_avatar_detail_record(detail: AvatarDetail) -> ExternResult<Record> {
 #[hdk_extern] pub fn get_avatar_detail_by_id(v: String) -> ExternResult<Option<Record>> { latest("detail-id", &v, LinkTypes::AvatarDetailById) }
 #[hdk_extern] pub fn get_avatar_detail_by_username(v: String) -> ExternResult<Option<Record>> { latest("detail-username", &v, LinkTypes::AvatarDetailByUsername) }
 #[hdk_extern] pub fn get_avatar_detail_by_email(v: String) -> ExternResult<Option<Record>> { latest("detail-email", &v, LinkTypes::AvatarDetailByEmail) }
+#[hdk_extern] pub fn get_avatar_details_by_id(v: String) -> ExternResult<Vec<Record>> { linked_records("detail-id", &v, LinkTypes::AvatarDetailById) }
+#[hdk_extern] pub fn get_avatar_details_by_username(v: String) -> ExternResult<Vec<Record>> { linked_records("detail-username", &v, LinkTypes::AvatarDetailByUsername) }
+#[hdk_extern] pub fn get_avatar_details_by_email(v: String) -> ExternResult<Vec<Record>> { linked_records("detail-email", &v, LinkTypes::AvatarDetailByEmail) }
 #[hdk_extern] pub fn get_all_avatar_details(_: ()) -> ExternResult<Vec<Record>> { linked_records("details", "all", LinkTypes::AllAvatarDetails) }
 #[derive(Serialize, Deserialize, Debug)]
 pub struct UpdateAvatarDetailInput { pub original_action_hash: ActionHash, pub updated_entry: AvatarDetail }
@@ -203,6 +295,7 @@ fn create_holon_record(holon: Holon) -> ExternResult<Record> {
 #[hdk_extern] pub fn create_entry_holon(v: Holon) -> ExternResult<Record> { create_holon_record(v) }
 #[hdk_extern] pub fn get_entry_holon(hash: ActionHash) -> ExternResult<Option<Record>> { get(hash, GetOptions::default()) }
 #[hdk_extern] pub fn get_holon_by_id(v: String) -> ExternResult<Option<Record>> { latest("holon-id", &v, LinkTypes::HolonById) }
+#[hdk_extern] pub fn get_holons_by_id(v: String) -> ExternResult<Vec<Record>> { linked_records("holon-id", &v, LinkTypes::HolonById) }
 #[hdk_extern] pub fn get_holon_by_provider_key(v: String) -> ExternResult<Option<Record>> { latest("holon-provider", &v, LinkTypes::HolonByProviderKey) }
 #[hdk_extern] pub fn get_holon_by_custom_key(v: String) -> ExternResult<Option<Record>> { latest("holon-custom", &v, LinkTypes::HolonByCustomKey) }
 #[hdk_extern] pub fn get_holon_by_meta_data(v: String) -> ExternResult<Option<Record>> { latest("holon-metadata", &v, LinkTypes::HolonByMetadata) }

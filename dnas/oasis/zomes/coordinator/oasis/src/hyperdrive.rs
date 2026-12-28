@@ -10,18 +10,39 @@ fn entity_path(mutation: &HyperDriveMutation) -> Path {
         mutation.avatar_id, mutation.entity_type, mutation.entity_id))
 }
 
+/// This agent's own link for an operation, if it has one. An operation id copied by another agent never stands in for it.
+fn own_operation(operation_id: &str) -> ExternResult<Option<Link>> {
+    let me = agent_info()?.agent_initial_pubkey;
+    Ok(operation_links(operation_id)?.into_iter().find(|link| link.author == me))
+}
+
+fn operation_links(operation_id: &str) -> ExternResult<Vec<Link>> {
+    let mut links = get_links(LinkQuery::try_new(operation_path(operation_id).path_entry_hash()?,
+        LinkTypes::HyperDriveOperations)?, GetStrategy::default())?;
+    links.sort_by_key(|link| link.timestamp);
+    Ok(links)
+}
+
 /// Atomically appends a replicated mutation and its two immutable indexes to the
 /// caller's source chain. Replays return the original record without appending actions.
 #[hdk_extern]
 pub fn apply_hyperdrive_mutation(mutation: HyperDriveMutation) -> ExternResult<Record> {
     let op_path = operation_path(&mutation.operation_id);
-    let existing = get_links(LinkQuery::try_new(op_path.path_entry_hash()?, LinkTypes::HyperDriveOperations)?, GetStrategy::default())?;
-    if let Some(link) = existing.into_iter().next() {
+    if let Some(link) = own_operation(&mutation.operation_id)? {
         let action_hash = ActionHash::try_from(link.target)
             .map_err(|_| wasm_error!(WasmErrorInner::Guest(
                 "HyperDrive operation index target is not an action hash".to_string())))?;
-        return get(action_hash, GetOptions::default())?.ok_or(wasm_error!(
-            WasmErrorInner::Guest("Indexed HyperDrive mutation is unavailable".to_string())));
+        let record = get(action_hash, GetOptions::default())?.ok_or(wasm_error!(
+            WasmErrorInner::Guest("Indexed HyperDrive mutation is unavailable".to_string())))?;
+        let stored: HyperDriveMutation = record.entry().to_app_option()
+            .map_err(|error| wasm_error!(error))?
+            .ok_or(wasm_error!(WasmErrorInner::Guest(
+                "Indexed HyperDrive action has no mutation entry".to_string())))?;
+        if stored != mutation {
+            return Err(wasm_error!(WasmErrorInner::Guest(
+                "HyperDrive operation ID is already bound to a different mutation".to_string())));
+        }
+        return Ok(record);
     }
 
     let entity_index = entity_path(&mutation);
@@ -36,9 +57,11 @@ pub fn apply_hyperdrive_mutation(mutation: HyperDriveMutation) -> ExternResult<R
 
 #[hdk_extern]
 pub fn get_hyperdrive_mutation(operation_id: String) -> ExternResult<Option<Record>> {
-    let links = get_links(LinkQuery::try_new(operation_path(&operation_id).path_entry_hash()?,
-        LinkTypes::HyperDriveOperations)?, GetStrategy::default())?;
-    match links.into_iter().next() {
+    let link = match own_operation(&operation_id)? {
+        Some(link) => Some(link),
+        None => operation_links(&operation_id)?.into_iter().next(),
+    };
+    match link {
         Some(link) => {
             let action_hash = ActionHash::try_from(link.target)
                 .map_err(|_| wasm_error!(WasmErrorInner::Guest(
