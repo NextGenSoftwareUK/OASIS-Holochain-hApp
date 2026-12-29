@@ -560,3 +560,43 @@ async fn holon_replicas_follow_their_lineage_and_deletes_are_remembered() {
     let head: Option<HolonReplica> = conductor.call(&zome, "get_holon_replica_head", "holon-1".to_string()).await;
     assert_eq!(head.unwrap().version, 300, "versions past one byte still sort by number");
 }
+
+// Uses the test build, where membership runs out after 40 seconds and is renewed from 20 seconds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_player_who_stops_listing_leaves_the_session_and_listing_brings_them_back() {
+    let test_dna = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../workdir/oasis-test.dna");
+    let dna = SweetDnaFile::from_bundle(&test_dna).await.unwrap();
+    let mut conductor = SweetConductor::standard().await;
+    let apps = conductor.setup_apps("oasis", 2, [&dna]).await.unwrap();
+    let ((alice,), (bob,)) = apps.into_tuples();
+    let (mine, theirs) = (alice.zome("oasis"), bob.zome("oasis"));
+    let join = |name: &str| oasis::hypernet::HyperNETJoinInput { session: "zone".into(), player_name: name.into() };
+    let names = |peers: Vec<oasis::hypernet::HyperNETPeer>| {
+        let mut names: Vec<String> = peers.into_iter().map(|p| p.player_name).collect();
+        names.sort();
+        names
+    };
+
+    let _: Vec<oasis::hypernet::HyperNETPeer> = conductor.call(&mine, "hypernet_join", join("Alice")).await;
+    let _: Vec<oasis::hypernet::HyperNETPeer> = conductor.call(&theirs, "hypernet_join", join("Bob")).await;
+    holochain::sweettest::await_consistency([&alice, &bob]).await.unwrap();
+    let both = names(conductor.call(&mine, "hypernet_peers", "zone".to_string()).await);
+    assert_eq!(both, vec!["Alice", "Bob"]);
+
+    // Alice keeps listing, as clients do. Bob does nothing, as if his client had crashed.
+    for _ in 0..9 {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        let _: Vec<oasis::hypernet::HyperNETPeer> = conductor.call(&mine, "hypernet_peers", "zone".to_string()).await;
+    }
+    holochain::sweettest::await_consistency([&alice, &bob]).await.unwrap();
+    let left = names(conductor.call(&mine, "hypernet_peers", "zone".to_string()).await);
+    assert_eq!(left, vec!["Alice"], "a player who stopped listing is still in the session");
+
+    // Alice joined more than 40 seconds ago too, so Bob only sees her because listing renewed her. His own listing
+    // puts him back.
+    let seen = names(conductor.call(&theirs, "hypernet_peers", "zone".to_string()).await);
+    assert_eq!(seen, vec!["Alice", "Bob"]);
+    holochain::sweettest::await_consistency([&alice, &bob]).await.unwrap();
+    let back = names(conductor.call(&mine, "hypernet_peers", "zone".to_string()).await);
+    assert_eq!(back, vec!["Alice", "Bob"]);
+}

@@ -59,7 +59,11 @@ fn now_micros() -> ExternResult<i64> {
 }
 
 /// A membership link counts for this long. Nobody else can delete the link of a player who crashed, so it has to run out.
+#[cfg(not(feature = "test_links"))]
 pub(crate) const MEMBERSHIP_MICROS: i64 = 60 * 60 * 1_000_000;
+/// Short enough for a conductor test to wait for it. Never in a released build.
+#[cfg(feature = "test_links")]
+pub(crate) const MEMBERSHIP_MICROS: i64 = 40 * 1_000_000;
 /// Listing a session renews your own link once it is this old. Clients list every few seconds (ONET: every minute).
 const RENEW_AFTER_MICROS: i64 = MEMBERSHIP_MICROS / 2;
 
@@ -173,6 +177,8 @@ pub fn hypernet_peers(session: String) -> ExternResult<Vec<HyperNETPeer>> {
 }
 
 /// Send bytes to the other players (or just `to`). Fire and forget: delivered as remote signals, not stored.
+/// Sending does not renew your membership, because it writes nothing. A client that stays longer than an hour has to
+/// list the session (`hypernet_peers`) at least every half hour, or the others stop sending to it.
 #[hdk_extern]
 pub fn hypernet_send(input: HyperNETSendInput) -> ExternResult<u32> {
     let me = agent_info()?.agent_initial_pubkey;

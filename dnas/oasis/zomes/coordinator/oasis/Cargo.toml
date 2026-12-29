@@ -8,7 +8,8 @@ crate-type = ["cdylib", "rlib"]
 name = "oasis"
 
 [features]
-# Adds a function the tests need to act as an agent running a changed app. Never on in a released build.
+# Adds a function the tests need to act as an agent running a changed app, and makes session membership run out after
+# 40 seconds instead of an hour. Never on in a released build.
 test_links = []
 
 [dependencies]
