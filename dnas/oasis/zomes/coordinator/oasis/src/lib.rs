@@ -91,6 +91,11 @@ fn remove_index(index: Vec<Index>, target: &ActionHash) -> ExternResult<()> {
 fn index_records(kind: &str, value: &str, link_type: LinkTypes) -> ExternResult<Vec<Record>> {
     let mut links = get_links(LinkQuery::try_new(index_base(kind, value)?, link_type)?, GetStrategy::default())?;
     links.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    records_of(links)
+}
+
+/// The live records these links point at, in the links' order, without the ones linked by someone else.
+fn records_of(links: Vec<Link>) -> ExternResult<Vec<Record>> {
     let (mut authors, mut inputs) = (Vec::new(), Vec::new());
     for link in links {
         let Ok(hash) = ActionHash::try_from(link.target) else { continue };
@@ -107,14 +112,59 @@ fn index_records(kind: &str, value: &str, link_type: LinkTypes) -> ExternResult<
 /// removed their old index entries still has several versions linked, so they are reduced here. Authors are kept apart, so
 /// another agent's record under the same id never takes the place of yours.
 fn linked_records(kind: &str, value: &str, link_type: LinkTypes) -> ExternResult<Vec<Record>> {
+    let mut records = newest_versions(index_records(kind, value, link_type)?)?;
+    records.sort_by_key(|record| record.action().timestamp());
+    Ok(records)
+}
+
+/// Keeps the first record of each author and id, so give it the newest first.
+fn newest_versions(newest_first: Vec<Record>) -> ExternResult<Vec<Record>> {
     let mut seen = std::collections::HashSet::new();
     let mut records = Vec::new();
-    for record in index_records(kind, value, link_type)? {
+    for record in newest_first {
         let identity = index_of(&record)?.into_iter().next().map(|(_, id, _)| (record.action().author().clone(), id));
         if identity.map_or(true, |identity| seen.insert(identity)) { records.push(record); }
     }
-    records.sort_by_key(|record| record.action().timestamp());
     Ok(records)
+}
+
+/// Where a page ended. Links made in the same microsecond are told apart by their hash.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct PageCursor { pub timestamp: Timestamp, pub link: ActionHash }
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct PageInput {
+    /// Index entries read for one page, 1 to 1000.
+    pub limit: u32,
+    /// The `next` of the page before. None starts with the newest.
+    #[serde(default)]
+    pub after: Option<PageCursor>,
+    /// Leaves out what was last saved before this time.
+    #[serde(default)]
+    pub since: Option<Timestamp>,
+}
+
+/// `next` is None on the last page. A page can hold fewer records than the limit and still have a `next`.
+#[derive(Serialize, Deserialize, Debug)]
+pub struct RecordPage { pub records: Vec<Record>, pub next: Option<PageCursor> }
+
+const MAX_PAGE: u32 = 1000;
+
+/// One page of the records under an index address, newest first. Only this page's records are read. Data written before
+/// updates removed their old index entries can show an old version on a later page than its newest one.
+fn record_page(kind: &str, value: &str, link_type: LinkTypes, input: PageInput) -> ExternResult<RecordPage> {
+    if input.limit == 0 || input.limit > MAX_PAGE {
+        return Err(wasm_error!(WasmErrorInner::Guest(format!("the page limit must be 1 to {MAX_PAGE}"))));
+    }
+    let mut links = get_links(LinkQuery::try_new(index_base(kind, value)?, link_type)?, GetStrategy::default())?;
+    links.retain(|link| input.since.map_or(true, |since| link.timestamp >= since)
+        && input.after.as_ref().map_or(true, |after| (link.timestamp, &link.create_link_hash) < (after.timestamp, &after.link)));
+    links.sort_by(|a, b| (b.timestamp, &b.create_link_hash).cmp(&(a.timestamp, &a.create_link_hash)));
+    let more = links.len() > input.limit as usize;
+    links.truncate(input.limit as usize);
+    let next = links.last().filter(|_| more)
+        .map(|link| PageCursor { timestamp: link.timestamp, link: link.create_link_hash.clone() });
+    Ok(RecordPage { records: newest_versions(records_of(links)?)?, next })
 }
 
 /// The newest record under an index address that this agent wrote: the only kind it can delete.
@@ -223,6 +273,7 @@ fn create_avatar_record(avatar: Avatar) -> ExternResult<Record> {
 #[hdk_extern] pub fn get_avatars_by_username(value: String) -> ExternResult<Vec<Record>> { linked_records("avatar-username", &value, LinkTypes::AvatarByUsername) }
 #[hdk_extern] pub fn get_avatars_by_email(value: String) -> ExternResult<Vec<Record>> { linked_records("avatar-email", &value, LinkTypes::AvatarByEmail) }
 #[hdk_extern] pub fn get_all_avatars(_: ()) -> ExternResult<Vec<Record>> { linked_records("avatars", "all", LinkTypes::AllAvatars) }
+#[hdk_extern] pub fn get_avatars_page(v: PageInput) -> ExternResult<RecordPage> { record_page("avatars", "all", LinkTypes::AllAvatars, v) }
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct UpdateAvatarInput { pub original_action_hash: ActionHash, pub updated_entry: Avatar }
@@ -283,6 +334,7 @@ fn create_avatar_detail_record(detail: AvatarDetail) -> ExternResult<Record> {
 #[hdk_extern] pub fn get_avatar_details_by_username(v: String) -> ExternResult<Vec<Record>> { linked_records("detail-username", &v, LinkTypes::AvatarDetailByUsername) }
 #[hdk_extern] pub fn get_avatar_details_by_email(v: String) -> ExternResult<Vec<Record>> { linked_records("detail-email", &v, LinkTypes::AvatarDetailByEmail) }
 #[hdk_extern] pub fn get_all_avatar_details(_: ()) -> ExternResult<Vec<Record>> { linked_records("details", "all", LinkTypes::AllAvatarDetails) }
+#[hdk_extern] pub fn get_avatar_details_page(v: PageInput) -> ExternResult<RecordPage> { record_page("details", "all", LinkTypes::AllAvatarDetails, v) }
 #[derive(Serialize, Deserialize, Debug)]
 pub struct UpdateAvatarDetailInput { pub original_action_hash: ActionHash, pub updated_entry: AvatarDetail }
 #[hdk_extern] pub fn update_entry_avatar_detail(v: UpdateAvatarDetailInput) -> ExternResult<Record> { let index = detail_index(&v.updated_entry); update_indexed(v.original_action_hash, &EntryTypes::AvatarDetail(v.updated_entry), index) }
@@ -314,6 +366,7 @@ fn create_holon_record(holon: Holon) -> ExternResult<Record> {
 #[hdk_extern] pub fn get_holons_for_parent_by_custom_key(v: String) -> ExternResult<Vec<Record>> { linked_records("holon-custom", &v, LinkTypes::HolonByCustomKey) }
 #[hdk_extern] pub fn get_holons_for_parent_by_meta_data(v: String) -> ExternResult<Vec<Record>> { linked_records("holon-metadata", &v, LinkTypes::HolonByMetadata) }
 #[hdk_extern] pub fn get_all_holons(_: ()) -> ExternResult<Vec<Record>> { linked_records("holons", "all", LinkTypes::AllHolons) }
+#[hdk_extern] pub fn get_holons_page(v: PageInput) -> ExternResult<RecordPage> { record_page("holons", "all", LinkTypes::AllHolons, v) }
 #[hdk_extern] pub fn save_all_holons(values: Vec<Holon>) -> ExternResult<Vec<Record>> { values.into_iter().map(create_holon_record).collect() }
 #[derive(Serialize, Deserialize, Debug)]
 pub struct UpdateHolonInput { pub original_action_hash: ActionHash, pub updated_entry: Holon }

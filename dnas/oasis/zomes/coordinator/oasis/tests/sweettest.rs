@@ -188,6 +188,61 @@ async fn updates_leave_one_version_and_delete_removes_all() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn lists_come_in_pages_newest_first() {
+    let dna = SweetDnaFile::from_bundle(&dna_path()).await.unwrap();
+    let mut conductor = SweetConductor::standard().await;
+    let app = conductor.setup_app("oasis", [&dna]).await.unwrap();
+    let zome = app.into_cells()[0].zome("oasis");
+    let holon = |id: &str, name: &str| -> Holon { serde_json::from_value(serde_json::json!({"id": id, "name": name})).unwrap() };
+    let page = |limit, after, since| oasis::PageInput { limit, after, since };
+    let hashes = |records: &[Record]| records.iter().map(|record| record.action_address().clone()).collect::<Vec<_>>();
+
+    let empty: oasis::RecordPage = conductor.call(&zome, "get_holons_page", page(2, None, None)).await;
+    assert!(empty.records.is_empty() && empty.next.is_none());
+
+    let mut saved = Vec::new();
+    for index in 0..5 {
+        let record: Record = conductor.call(&zome, "create_entry_holon", holon(&format!("page-{index}"), "first")).await;
+        saved.push(record);
+    }
+    // An edit moves a holon to the front, and its old version is not listed.
+    let edited: Record = conductor.call(&zome, "update_entry_holon", oasis::UpdateHolonInput {
+        original_action_hash: saved[0].action_address().clone(),
+        updated_entry: holon("page-0", "second"),
+    }).await;
+    let expected = hashes(&[edited.clone(), saved[4].clone(), saved[3].clone(), saved[2].clone(), saved[1].clone()]);
+
+    let (mut listed, mut sizes, mut after) = (Vec::new(), Vec::new(), None);
+    loop {
+        let next: oasis::RecordPage = conductor.call(&zome, "get_holons_page", page(2, after.clone(), None)).await;
+        sizes.push(next.records.len());
+        listed.extend(hashes(&next.records));
+        after = next.next;
+        if after.is_none() { break; }
+    }
+    assert_eq!(sizes, vec![2, 2, 1]);
+    assert_eq!(listed, expected);
+
+    let whole: oasis::RecordPage = conductor.call(&zome, "get_holons_page", page(5, None, None)).await;
+    assert_eq!(hashes(&whole.records), expected);
+    assert!(whole.next.is_none(), "a full last page has no next page");
+
+    let recent: oasis::RecordPage = conductor.call(&zome, "get_holons_page", page(10, None, Some(edited.action().timestamp()))).await;
+    assert_eq!(hashes(&recent.records), hashes(&[edited]));
+
+    for limit in [0, 1001] {
+        let refused: Result<oasis::RecordPage, _> = conductor.call_fallible(&zome, "get_holons_page", page(limit, None, None)).await;
+        assert!(refused.is_err(), "a page of {limit} was accepted");
+    }
+
+    let saved: Record = conductor.call(&zome, "create_entry_avatar", avatar("page-avatar")).await;
+    let avatars: oasis::RecordPage = conductor.call(&zome, "get_avatars_page", page(1, None, None)).await;
+    assert_eq!(hashes(&avatars.records), hashes(&[saved]));
+    let details: oasis::RecordPage = conductor.call(&zome, "get_avatar_details_page", page(1, None, None)).await;
+    assert!(details.records.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_edited_collection_entry_stays_current_and_can_be_removed() {
     let dna = SweetDnaFile::from_bundle(&dna_path()).await.unwrap();
     let mut conductor = SweetConductor::standard().await;
