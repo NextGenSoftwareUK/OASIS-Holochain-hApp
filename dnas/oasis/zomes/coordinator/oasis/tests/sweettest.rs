@@ -490,14 +490,14 @@ async fn a_strangers_links_do_not_get_in_the_way() {
     let page = || oasis::PageInput { limit: 50, after: None, since: None };
     let avatars: Vec<Record> = conductor.call(&mine, "get_all_avatars", ()).await;
     assert_eq!(avatars.len(), 1);
-    assert_eq!(addresses(&avatars), [second.action_address().clone()].into());
+    assert_eq!(addresses(&avatars), std::collections::HashSet::from([second.action_address().clone()]));
     let holons: Vec<Record> = conductor.call(&mine, "get_all_holons", ()).await;
     assert_eq!(holons.len(), 2);
-    assert_eq!(addresses(&holons), [hers.action_address().clone(), his.action_address().clone()].into());
+    assert_eq!(addresses(&holons), std::collections::HashSet::from([hers.action_address().clone(), his.action_address().clone()]));
     let avatars: oasis::RecordPage = conductor.call(&mine, "get_avatars_page", page()).await;
-    assert_eq!(addresses(&avatars.records), [second.action_address().clone()].into());
+    assert_eq!(addresses(&avatars.records), std::collections::HashSet::from([second.action_address().clone()]));
     let holons: oasis::RecordPage = conductor.call(&mine, "get_holons_page", page()).await;
-    assert_eq!(addresses(&holons.records), [hers.action_address().clone(), his.action_address().clone()].into());
+    assert_eq!(addresses(&holons.records), std::collections::HashSet::from([hers.action_address().clone(), his.action_address().clone()]));
 
     // Alice can take out what she added; Bob's own entry stays.
     let member = || oasis::AvatarCollectionInput { collection_anchor: "crowd".into(), entry_action_hash: second.action_address().clone() };
