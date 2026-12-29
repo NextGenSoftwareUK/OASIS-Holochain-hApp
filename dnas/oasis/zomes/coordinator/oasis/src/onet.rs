@@ -9,7 +9,7 @@
 
 use hdk::prelude::*;
 
-use crate::hypernet::{peers, send_to, session_base, session_links, signal, HyperNETPeer};
+use crate::hypernet::{announce, others_in, peers, send_to, session_links, signal, HyperNETPeer};
 use oasis_integrity::*;
 
 pub const ONET_SESSION: &str = "onet";
@@ -66,16 +66,13 @@ pub(crate) fn validate_record(record: &ONETNodeRecord) -> Result<String, String>
 pub fn onet_register_node(record: ONETNodeRecord) -> ExternResult<Vec<ONETNode>> {
     let json = validate_record(&record).map_err(|e| invalid(&e))?;
     let me = agent_info()?.agent_initial_pubkey;
-    for link in session_links(ONET_SESSION)? {
-        if AgentPubKey::try_from(link.target.clone()).map(|a| a == me).unwrap_or(false) {
-            delete_link(link.create_link_hash, GetOptions::default())?;
-        }
-    }
-    create_link(session_base(ONET_SESSION)?, me, LinkTypes::AllAvatars, LinkTag::new(json.into_bytes()))?;
-    onet_nodes(())
+    let links = session_links(ONET_SESSION)?;
+    announce(ONET_SESSION, &me, LinkTag::new(json.into_bytes()), &links)?;
+    let mut nodes: Vec<ONETNode> = others_in(&links, &me, sys_time()?).into_iter().filter_map(node_from_peer).collect();
+    nodes.push(ONETNode { agent: me, record });
+    Ok(nodes)
 }
 
-/// Every agent with a well-formed ONET node record (records that do not parse or validate are skipped).
 #[hdk_extern]
 pub fn onet_nodes(_: ()) -> ExternResult<Vec<ONETNode>> {
     Ok(peers(ONET_SESSION)?.into_iter().filter_map(node_from_peer).collect())
