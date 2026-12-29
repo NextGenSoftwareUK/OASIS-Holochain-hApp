@@ -473,6 +473,32 @@ async fn a_strangers_links_do_not_get_in_the_way() {
     let all: Vec<Record> = conductor.call(&mine, "get_all_avatars", ()).await;
     assert_eq!(all.iter().map(|r| r.action_address()).collect::<Vec<_>>(), vec![second.action_address()]);
 
+    // A record is only listed under an address it belongs to, whoever linked it there.
+    let holon = |id: &str| -> Holon { serde_json::from_value(serde_json::json!({"id": id, "name": id})).unwrap() };
+    let hers: Record = conductor.call(&mine, "create_entry_holon", holon("hers")).await;
+    let his: Record = conductor.call(&theirs, "create_entry_holon", holon("his")).await;
+    let no_entry: ActionHash = conductor.call(&theirs, "test_add_link", ("elsewhere".to_string(), agent(), String::new())).await;
+    for (path, target) in [
+        ("oasis.avatars.all", record(&no_entry)),
+        ("oasis.avatars.all", record(his.action_address())),
+        ("oasis.holons.all", record(&no_entry)),
+    ] {
+        let _: ActionHash = conductor.call(&theirs, "test_add_link", (path.to_string(), target, String::new())).await;
+    }
+    holochain::sweettest::await_consistency([&alice, &bob]).await.unwrap();
+    let addresses = |records: &[Record]| records.iter().map(|r| r.action_address().clone()).collect::<std::collections::HashSet<_>>();
+    let page = || oasis::PageInput { limit: 50, after: None, since: None };
+    let avatars: Vec<Record> = conductor.call(&mine, "get_all_avatars", ()).await;
+    assert_eq!(avatars.len(), 1);
+    assert_eq!(addresses(&avatars), [second.action_address().clone()].into());
+    let holons: Vec<Record> = conductor.call(&mine, "get_all_holons", ()).await;
+    assert_eq!(holons.len(), 2);
+    assert_eq!(addresses(&holons), [hers.action_address().clone(), his.action_address().clone()].into());
+    let avatars: oasis::RecordPage = conductor.call(&mine, "get_avatars_page", page()).await;
+    assert_eq!(addresses(&avatars.records), [second.action_address().clone()].into());
+    let holons: oasis::RecordPage = conductor.call(&mine, "get_holons_page", page()).await;
+    assert_eq!(addresses(&holons.records), [hers.action_address().clone(), his.action_address().clone()].into());
+
     // Alice can take out what she added; Bob's own entry stays.
     let member = || oasis::AvatarCollectionInput { collection_anchor: "crowd".into(), entry_action_hash: second.action_address().clone() };
     let _: () = conductor.call(&mine, "add_avatar_to_collection", member()).await;

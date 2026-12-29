@@ -89,9 +89,25 @@ fn remove_index(index: Vec<Index>, target: &ActionHash) -> ExternResult<()> {
 /// The live records under one index address, newest first. A link counts only when the record's own author made it: anyone
 /// can add an `AllAvatars` link, and such a link must not stop a listing or put an old version in place of the newest.
 fn index_records(kind: &str, value: &str, link_type: LinkTypes) -> ExternResult<Vec<Record>> {
-    let mut links = get_links(LinkQuery::try_new(index_base(kind, value)?, link_type)?, GetStrategy::default())?;
+    let base = index_base(kind, value)?;
+    let mut links = get_links(LinkQuery::try_new(base.clone(), link_type)?, GetStrategy::default())?;
     links.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
-    records_of(links)
+    indexed_records(links, &base, link_type)
+}
+
+/// The records these links point at that belong under this index address: one of the record's own index entries has it.
+fn indexed_records(links: Vec<Link>, base: &EntryHash, link_type: LinkTypes) -> ExternResult<Vec<Record>> {
+    let mut records = records_of(links)?;
+    records.retain(|record| belongs_under(record, base, link_type));
+    Ok(records)
+}
+
+fn belongs_under(record: &Record, base: &EntryHash, link_type: LinkTypes) -> bool {
+    let wanted = std::mem::discriminant(&link_type);
+    // A record that can't be read belongs nowhere, and must not stop the listing.
+    index_of(record).map_or(false, |index| index.iter().any(|(kind, value, link_type)| {
+        std::mem::discriminant(link_type) == wanted && index_base(kind, value).map_or(false, |own| &own == base)
+    }))
 }
 
 /// The live records these links point at, in the links' order, without the ones linked by someone else.
@@ -156,7 +172,8 @@ fn record_page(kind: &str, value: &str, link_type: LinkTypes, input: PageInput) 
     if input.limit == 0 || input.limit > MAX_PAGE {
         return Err(wasm_error!(WasmErrorInner::Guest(format!("the page limit must be 1 to {MAX_PAGE}"))));
     }
-    let mut links = get_links(LinkQuery::try_new(index_base(kind, value)?, link_type)?, GetStrategy::default())?;
+    let base = index_base(kind, value)?;
+    let mut links = get_links(LinkQuery::try_new(base.clone(), link_type)?, GetStrategy::default())?;
     links.retain(|link| input.since.map_or(true, |since| link.timestamp >= since)
         && input.after.as_ref().map_or(true, |after| (link.timestamp, &link.create_link_hash) < (after.timestamp, &after.link)));
     links.sort_by(|a, b| (b.timestamp, &b.create_link_hash).cmp(&(a.timestamp, &a.create_link_hash)));
@@ -164,7 +181,7 @@ fn record_page(kind: &str, value: &str, link_type: LinkTypes, input: PageInput) 
     links.truncate(input.limit as usize);
     let next = links.last().filter(|_| more)
         .map(|link| PageCursor { timestamp: link.timestamp, link: link.create_link_hash.clone() });
-    Ok(RecordPage { records: newest_versions(records_of(links)?)?, next })
+    Ok(RecordPage { records: newest_versions(indexed_records(links, &base, link_type)?)?, next })
 }
 
 /// The newest record under an index address that this agent wrote: the only kind it can delete.
@@ -340,12 +357,14 @@ pub struct UpdateAvatarDetailInput { pub original_action_hash: ActionHash, pub u
 #[hdk_extern] pub fn update_entry_avatar_detail(v: UpdateAvatarDetailInput) -> ExternResult<Record> { let index = detail_index(&v.updated_entry); update_indexed(v.original_action_hash, &EntryTypes::AvatarDetail(v.updated_entry), index) }
 #[hdk_extern] pub fn delete_entry_avatar_detail(hash: ActionHash) -> ExternResult<Record> { delete_record(hash) }
 
-/// Makes an `AllAvatars` link the way another agent's own build could. Only in the test build, never in the released app.
+/// Makes a link the way another agent's own build could, `AllHolons` under the holon list and `AllAvatars` anywhere else.
+/// Only in the test build, never in the released app.
 #[cfg(feature = "test_links")]
 #[hdk_extern]
 pub fn test_add_link(input: (String, AnyLinkableHash, String)) -> ExternResult<ActionHash> {
     let (path, target, tag) = input;
-    create_link(Path::from(path).path_entry_hash()?, target, LinkTypes::AllAvatars, LinkTag::new(tag.into_bytes()))
+    let link_type = if path == "oasis.holons.all" { LinkTypes::AllHolons } else { LinkTypes::AllAvatars };
+    create_link(Path::from(path).path_entry_hash()?, target, link_type, LinkTag::new(tag.into_bytes()))
 }
 
 fn value_key(value: &Value) -> String { value.to_string() }
