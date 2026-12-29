@@ -520,3 +520,43 @@ async fn a_strangers_links_do_not_get_in_the_way() {
     let gone: Vec<Record> = conductor.call(&mine, "get_all_avatars", ()).await;
     assert!(gone.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn holon_replicas_follow_their_lineage_and_deletes_are_remembered() {
+    use oasis::hyperdrive::HolonReplica;
+    let dna = SweetDnaFile::from_bundle(&dna_path()).await.unwrap();
+    let mut conductor = SweetConductor::standard().await;
+    let app = conductor.setup_app("oasis", [&dna]).await.unwrap();
+    let cell = &app.into_cells()[0];
+    let zome = cell.zome("oasis");
+    let replica = |version: u32, id: &str, previous: &str, deleted: bool| HolonReplica {
+        operation_id: format!("operation-{id}"), avatar_id: "avatar-1".into(), entity_id: "holon-1".into(),
+        version_id: id.into(), previous_version_id: previous.into(), version, deleted, payload_json: format!("{{\"v\":\"{id}\"}}"),
+    };
+
+    let early: Result<bool, _> = conductor.call_fallible(&zome, "apply_holon_replica", replica(2, "b", "a", false)).await;
+    assert!(early.is_err(), "nothing is held, so only version 1 starts a lineage");
+    let first: bool = conductor.call(&zome, "apply_holon_replica", replica(1, "a", "", false)).await;
+    let again: bool = conductor.call(&zome, "apply_holon_replica", replica(1, "a", "", false)).await;
+    assert!(first && !again);
+    let sibling: Result<bool, _> = conductor.call_fallible(&zome, "apply_holon_replica", replica(1, "x", "", false)).await;
+    assert!(sibling.is_err());
+    let deleted: bool = conductor.call(&zome, "apply_holon_replica", replica(2, "gone", "a", true)).await;
+    assert!(deleted);
+    let late: Result<bool, _> = conductor.call_fallible(&zome, "apply_holon_replica", replica(2, "late", "a", false)).await;
+    assert!(late.is_err(), "a save based on the version before the delete cannot revive it");
+    let head: Option<HolonReplica> = conductor.call(&zome, "get_holon_replica_head", "holon-1".to_string()).await;
+    assert!(head.unwrap().deleted);
+    let restored: bool = conductor.call(&zome, "apply_holon_replica", replica(3, "c", "gone", false)).await;
+    assert!(restored);
+
+    let mut previous = "c".to_string();
+    for version in 4..=300u32 {
+        let id = format!("v{version}");
+        let written: bool = conductor.call(&zome, "apply_holon_replica", replica(version, &id, &previous, false)).await;
+        assert!(written, "version {version}");
+        previous = id;
+    }
+    let head: Option<HolonReplica> = conductor.call(&zome, "get_holon_replica_head", "holon-1".to_string()).await;
+    assert_eq!(head.unwrap().version, 300, "versions past one byte still sort by number");
+}
