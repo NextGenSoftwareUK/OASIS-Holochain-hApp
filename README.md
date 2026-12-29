@@ -78,6 +78,16 @@ npm run package
 You'll have the `oasis.webhapp` in `workdir`. This is what you should distribute so that the Holochain Launcher can install it.
 You will also have its subcomponent `oasis.happ` in the same folder`.
 
+## Listing records in pages
+
+`get_all_holons`, `get_all_avatars` and `get_all_avatar_details` return everything in one reply. For more than a few hundred records use `get_holons_page`, `get_avatars_page` or `get_avatar_details_page`:
+
+- `limit`: 1 to 1000.
+- `after`: the `next` value of the page before. Leave it out for the first page.
+- `since`: optional. Only records last saved at or after this time (microseconds). It does not report deletions.
+
+The reply is `{ records, next }`, newest first. `next` is empty on the last page. A record edited while you are paging moves to the front, so its new version can be missed: read again with `since` set to the time you started.
+
 ## Documentation
 
 This repository is using these tools:
